@@ -98,77 +98,83 @@ export const totalScore = f => Object.entries(f).reduce((s, [k, v]) => s + WEIGH
 
 export function regimeOf(r) {
   if (fin(r.adf) && r.adf < ADF_THRESHOLD) return ['range', 'Đi ngang'];
-  const above4h = fin(r.emaSlow4h) && r.c > r.emaSlow4h;
-  if (above4h && r.gap > 0) return ['up', 'Xu hướng tăng'];
-  if (!above4h && r.gap < 0) return ['down', 'Xu hướng giảm'];
+  if (!fin(r.emaSlow4h) || !fin(r.gap) || !fin(r.c)) return ['unclear', 'Chưa rõ xu hướng'];
+  if (r.c > r.emaSlow4h && r.gap > 0) return ['up', 'Xu hướng tăng'];
+  if (r.c < r.emaSlow4h && r.gap < 0) return ['down', 'Xu hướng giảm'];
   return ['unclear', 'Chưa rõ xu hướng'];
 }
 
-const num = (v, d) => v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
-const sg = (v, d = 2) => (v >= 0 ? '+' : '') + v.toFixed(d);
+const num = (v, d) => fin(v) ? v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }) : '—';
+const sg = (v, d = 2) => fin(v) ? (v >= 0 ? '+' : '') + v.toFixed(d) : '—';
 
 /** Đánh giá 1 coin từ hàng đã qua enrich (dùng nến cuối ĐÃ ĐÓNG) — giống advisor.assess */
 export function assess(pair, rows, { newsScore = 0, capital = 1000, riskPct = 1.5, allowFutures = true, price = null } = {}) {
+  if (!rows?.length) throw new Error(`Empty rows for ${pair}`);
   const r = rows.at(-1);
-  const px = price || r.c;
+  const px = price != null ? price : r.c;
+  if (!fin(px) || px <= 0) throw new Error(`Invalid price for ${pair}: ${px}`);
   const std = r.std, mean = r.mean;
+  const hasStd = fin(std) && std > 0, hasAtr = fin(r.atr) && r.atr > 0;
   const factors = scoreFactors(r, newsScore);
   const score = totalScore(factors);
   const [regime, regimeLabel] = regimeOf(r);
   const z = r.z, adf = r.adf, gap = r.gap, rs = r.rsi;
+  const adfStr = fin(adf) ? adf.toFixed(2) : '—';
+  const gapStr = fin(gap) ? sg(gap) + '%' : '—';
   const reasons = [];
   let zone = '', plan = null, stance, kind, pb, pbl;
   const fmt = v => num(v, px >= 10 ? 2 : 4);
   const P = o => planPosition({ capital, riskPct, entry: px, std, ...o });
 
   if (regime === 'range') {
-    reasons.push(`ADF = ${adf.toFixed(2)} < ${ADF_THRESHOLD} → giá dao động quanh trung bình, phù hợp đánh hồi quy.`);
+    reasons.push(`ADF = ${adfStr} < ${ADF_THRESHOLD} → giá dao động quanh trung bình, phù hợp đánh hồi quy.`);
     if (z <= -Z_ENTRY) {
       [stance, kind, pb, pbl] = ['Mua (hồi quy)', 'long', 'mean_rev', 'Mean Reversion — mua vùng quá bán'];
       reasons.push(`Z-Score ${sg(z)}σ: giá thấp bất thường so với trung bình ${fmt(mean)}.`);
-      plan = P({ mean, isLong: true, slMult: 2.0 });
+      if (hasStd) plan = P({ mean, isLong: true, slMult: 2.0 });
     } else if (z >= Z_ENTRY) {
-      [stance, kind] = ['Chốt lời / Short', 'short'];
+      stance = 'Chốt lời / Short';
+      kind = allowFutures ? 'short' : 'wait';
       [pb, pbl] = allowFutures ? ['short', 'Mean Reversion — Short vùng quá mua (Futures)'] : ['wait', 'Chốt lời Spot, không mua mới'];
       reasons.push(`Z-Score ${sg(z)}σ: giá cao bất thường, dễ quay về ${fmt(mean)}.`);
-      if (allowFutures) plan = P({ mean, isLong: false, slMult: 2.0 });
+      if (allowFutures && hasStd) plan = P({ mean, isLong: false, slMult: 2.0 });
     } else {
       [stance, kind, pb, pbl] = ['Chờ vùng giá đẹp', 'wait', 'mean_rev', 'Mean Reversion — đặt lệnh chờ'];
-      zone = `Mua quanh ${fmt(mean - 2 * std)} (−2σ) · Bán quanh ${fmt(mean + 2 * std)} (+2σ)`;
+      if (hasStd && fin(mean)) zone = `Mua quanh ${fmt(mean - 2 * std)} (−2σ) · Bán quanh ${fmt(mean + 2 * std)} (+2σ)`;
       reasons.push(`Z-Score ${sg(z)}σ còn trong vùng bình thường — chưa có lợi thế thống kê.`);
     }
   } else if (regime === 'up') {
-    reasons.push(`Giá trên EMA50 khung 4h và EMA20 > EMA50 (${sg(gap)}%) → xu hướng tăng.`);
+    reasons.push(`Giá trên EMA50 khung 4h và EMA20 > EMA50 (${gapStr}) → xu hướng tăng.`);
     if (fin(r.dcHigh) && r.c > r.dcHigh) {
       [stance, kind, pb, pbl] = ['Mua theo đà', 'long', 'breakout', 'Breakout — phá đỉnh 48 giờ'];
       reasons.push(`Giá vừa vượt đỉnh 48 giờ (${fmt(r.dcHigh)}) — lực mua mạnh.`);
-      plan = planPosition({ capital, riskPct, entry: px, std: r.atr / 2, mean: null, isLong: true, slMult: 5.0, tpMult: 10.0 });
+      if (hasAtr) plan = planPosition({ capital, riskPct, entry: px, std: r.atr / 2, mean: null, isLong: true, slMult: 5.0, tpMult: 10.0 });
     } else if (z < 0.5) {
       [stance, kind, pb, pbl] = ['Mua khi điều chỉnh', 'long', 'trend', 'Trend Following — mua nhịp điều chỉnh'];
       reasons.push(`Giá đang điều chỉnh về gần trung bình (Z ${sg(z)}σ) trong xu hướng tăng.`);
-      plan = P({ mean: null, isLong: true, slMult: 2.0, tpMult: 3.0 });
+      if (hasStd) plan = P({ mean: null, isLong: true, slMult: 2.0, tpMult: 3.0 });
     } else {
       [stance, kind, pb, pbl] = ['Chờ điều chỉnh', 'wait', 'trend', 'Trend Following — chờ giá về EMA20'];
       zone = `Chờ mua quanh EMA20 ≈ ${fmt(r.emaFast)}`;
-      reasons.push(`Giá đã cao (Z ${sg(z)}σ, RSI ${rs.toFixed(0)}) — mua lúc này dễ đu đỉnh.`);
+      reasons.push(`Giá đã cao (Z ${sg(z)}σ, RSI ${fin(rs) ? rs.toFixed(0) : '—'}) — mua lúc này dễ đu đỉnh.`);
     }
   } else if (regime === 'down') {
-    reasons.push(`Giá dưới EMA50 khung 4h và EMA20 < EMA50 (${sg(gap)}%) → xu hướng giảm.`);
+    reasons.push(`Giá dưới EMA50 khung 4h và EMA20 < EMA50 (${gapStr}) → xu hướng giảm.`);
     if (z <= -Z_ENTRY && rs < 30) {
       [stance, kind, pb, pbl] = ['Tích luỹ từng phần', 'wait', 'dca', 'Smart DCA — chia nhỏ vốn, chỉ dài hạn'];
-      reasons.push(`Quá bán sâu (Z ${sg(z)}σ, RSI ${rs.toFixed(0)}) nhưng xu hướng vẫn giảm: chỉ mua phần nhỏ, chia nhiều lần.`);
+      reasons.push(`Quá bán sâu (Z ${sg(z)}σ, RSI ${fin(rs) ? rs.toFixed(0) : '—'}) nhưng xu hướng vẫn giảm: chỉ mua phần nhỏ, chia nhiều lần.`);
     } else if (allowFutures && z > -1) {
       [stance, kind, pb, pbl] = ['Short khi hồi', 'short', 'short', 'Trend Following — Short (Futures)'];
       zone = `Chờ Short khi giá hồi về EMA20 ≈ ${fmt(r.emaFast)}`;
       reasons.push('Spot: đứng ngoài. Futures: chờ nhịp hồi lên để Short thuận xu hướng.');
-      plan = P({ mean: null, isLong: false, slMult: 2.0, tpMult: 3.0 });
+      if (hasStd) plan = P({ mean: null, isLong: false, slMult: 2.0, tpMult: 3.0 });
     } else {
       [stance, kind, pb, pbl] = ['Đứng ngoài', 'wait', 'wait', 'Đứng ngoài — không bắt dao rơi'];
       reasons.push('Không mua ngược xu hướng giảm khi chưa có tín hiệu đảo chiều.');
     }
   } else {
     [stance, kind, pb, pbl] = ['Đứng ngoài', 'wait', 'wait', 'Đứng ngoài — chờ tín hiệu rõ'];
-    reasons.push(`ADF ${fin(adf) ? adf.toFixed(2) : '—'} và EMA (${sg(gap)}%) chưa cho thấy xu hướng hay vùng đi ngang rõ ràng.`);
+    reasons.push(`ADF ${adfStr} và EMA (${gapStr}) chưa cho thấy xu hướng hay vùng đi ngang rõ ràng.`);
   }
 
   const keys = Object.keys(factors);
@@ -179,7 +185,7 @@ export function assess(pair, rows, { newsScore = 0, capital = 1000, riskPct = 1.
 
   return { pair, price: px, t: r.t, regime, regimeLabel, factors, score, stance, kind, playbook: pb, playbookLabel: pbl,
            reasons, zone, plan,
-           metrics: { z, adf, gap, rsi: rs, roc7d: r.roc7d, volAnn: r.volAnn, atrPct: r.atr / px * 100 } };
+           metrics: { z, adf, gap, rsi: rs, roc7d: r.roc7d, volAnn: r.volAnn, atrPct: hasAtr ? r.atr / px * 100 : NaN } };
 }
 
 export function mood(scores) {
@@ -191,20 +197,40 @@ export function mood(scores) {
   return ['Rất tích cực', 'long'];
 }
 
-/** Phân bổ vốn Spot đề xuất — giống advisor.allocate */
+/** Phân bổ vốn Spot đề xuất — giống advisor.allocate (water-filling tới invest) */
 export function allocate(items, profileKey, capital) {
   const prof = PROFILES[profileKey];
   const picks = items.filter(a => a.score > 0 && a.regime !== 'down');
   const rows = [];
   if (picks.length) {
-    const raw = picks.map(a => a.score / Math.max(a.metrics.volAnn, 1));
-    const sum = raw.reduce((a, b) => a + b, 0);
+    const raw = picks.map(a => {
+      const v = a.metrics?.volAnn;
+      const vol = fin(v) ? Math.max(v, 1) : 100;
+      return a.score / vol;
+    });
     const conviction = Math.min(1, picks.reduce((s, a) => s + a.score, 0) / picks.length / 50);
     const invest = (1 - prof.cash_min) * conviction;
-    picks.forEach((a, i) => {
-      const w = Math.min(raw[i] / sum * invest, prof.max_weight);
-      rows.push({ asset: a.pair, weight: w, usdt: w * capital, score: a.score, why: a.stance });
-    });
+    const cap = prof.max_weight;
+    const w = new Array(picks.length).fill(0);
+    const active = new Array(picks.length).fill(true);
+    let remaining = invest;
+    while (remaining > 1e-12 && active.some(Boolean)) {
+      let s = 0;
+      for (let i = 0; i < picks.length; i++) if (active[i]) s += raw[i];
+      if (s <= 0) break;
+      let anyOver = false;
+      for (let i = 0; i < picks.length; i++) {
+        if (!active[i]) continue;
+        const prop = remaining * (raw[i] / s);
+        if (prop > cap + 1e-12) { w[i] = cap; active[i] = false; anyOver = true; }
+      }
+      if (!anyOver) {
+        for (let i = 0; i < picks.length; i++) if (active[i]) w[i] = remaining * (raw[i] / s);
+        break;
+      }
+      remaining = Math.max(0, invest - w.reduce((a, b) => a + b, 0));
+    }
+    picks.forEach((a, i) => rows.push({ asset: a.pair, weight: w[i], usdt: w[i] * capital, score: a.score, why: a.stance }));
   }
   const cash = 1 - rows.reduce((s, r) => s + r.weight, 0);
   rows.push({ asset: 'USDT (tiền mặt)', weight: cash, usdt: cash * capital, score: null, why: 'Dự phòng rủi ro & chờ cơ hội' });

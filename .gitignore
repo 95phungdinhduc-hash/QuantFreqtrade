@@ -19,3 +19,7 @@ logs/
 *.sqlite-shm
 *.sqlite-wal
 user_data/hyperopt.lock
+
+# Local Antigravity skill manifest
+.agents/skills.json
+graphify-out/

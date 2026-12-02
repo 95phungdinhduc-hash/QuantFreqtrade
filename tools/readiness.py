@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +75,11 @@ def check_strategy() -> None:
                 "FROM trades WHERE is_open = 0").fetchone()
         finally:
             con.close()
-        days = (datetime.now() - datetime.fromisoformat(str(first)[:19])).days if first else 0
+        if first:
+            open_dt = datetime.fromisoformat(str(first)[:19]).replace(tzinfo=timezone.utc)
+            days = max(0, (datetime.now(timezone.utc) - open_dt).days)
+        else:
+            days = 0
         ok = n >= MIN_TRADES and days >= MIN_DAYS and profit > 0
         add(g, ok, f"Dry-run {bot}: ≥ {MIN_TRADES} lệnh, ≥ {MIN_DAYS} ngày, có lãi",
             f"{n} lệnh · {days} ngày · {profit:+.2f} USDT")

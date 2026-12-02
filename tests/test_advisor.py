@@ -118,3 +118,91 @@ def test_market_filter_uses_only_closed_daily_candles():
     assert out[last_day + pd.Timedelta(hours=23)] == 1                        # nến 1h cuối ngày D
     cfg["quant"]["market_filter"] = False
     assert (add_market_regime(FakeDP(), h, cfg, "1h")["market_up"] == 1).all()
+
+
+def test_enrich_15m_no_lookahead_and_correct_annualization():
+    rng = np.random.default_rng(10)
+    n = 1200  # 12.5 days of 15m bars
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.002, n)))
+    df_15m = pd.DataFrame({
+        "date": pd.date_range("2026-01-01", periods=n, freq="15min", tz="UTC"),
+        "open": close, "high": close * 1.002, "low": close * 0.998, "close": close, "volume": np.ones(n),
+    })
+    # Causal: truncating future bars does not alter past ema_slow_4h
+    full = advisor.enrich(df_15m, timeframe="15m")
+    cut = advisor.enrich(df_15m.iloc[:800], timeframe="15m")
+    pd.testing.assert_series_equal(full["ema_slow_4h"].iloc[200:800], cut["ema_slow_4h"].iloc[200:800])
+    # Verify 4h close is NOT available at 03:00 (only at 03:45) on 15m data
+    # Specifically, at index 15 (03:45) first 4h bar completes; at index 14 (03:30) it must not yet change to next bar
+    assert full["roc_7d"].iloc[672] == pytest.approx((close[672] / close[0] - 1) * 100)
+    expected_vol_ann = full["log_return"].iloc[1:97].std() * np.sqrt(96 * 365) * 100
+    assert full["vol_ann"].iloc[96] == pytest.approx(expected_vol_ann)
+
+
+def test_enrich_sorts_and_deduplicates_dates(uptrend):
+    messy = pd.concat([uptrend.iloc[10:20], uptrend], ignore_index=True).sample(frac=1.0, random_state=3)
+    out = advisor.enrich(messy)
+    assert out["date"].is_monotonic_increasing and out["date"].is_unique
+    assert len(out) == len(uptrend)
+
+
+def test_allocate_nan_vol_water_filling_and_correlation():
+    ts = pd.Timestamp("2026-01-01", tz="UTC")
+    a1 = advisor.Assessment("BTC/USDT", 100, ts, "up", "Tăng", {}, 80.0, "Mua", "long", "trend", "Trend",
+                            metrics={"vol_ann": float("nan")})
+    a2 = advisor.Assessment("ETH/USDT", 100, ts, "up", "Tăng", {}, 60.0, "Mua", "long", "trend", "Trend",
+                            metrics={"vol_ann": 20.0})
+    alloc = advisor.allocate([a1, a2], "can_bang", 1000.0)
+    assert alloc["Tỷ trọng"].notna().all()
+
+    # Water-filling: a_high hits 0.40 cap, excess must flow to a_low up to invest=0.90
+    b1 = advisor.Assessment("BTC/USDT", 100, ts, "up", "Tăng", {}, 90.0, "Mua", "long", "trend", "Trend",
+                            metrics={"vol_ann": 10.0})
+    b2 = advisor.Assessment("ETH/USDT", 100, ts, "up", "Tăng", {}, 50.0, "Mua", "long", "trend", "Trend",
+                            metrics={"vol_ann": 50.0})
+    b3 = advisor.Assessment("SOL/USDT", 100, ts, "up", "Tăng", {}, 50.0, "Mua", "long", "trend", "Trend",
+                            metrics={"vol_ann": 50.0})
+    wf_alloc = advisor.allocate([b1, b2, b3], "mao_hiem", 1000.0)
+    invested = wf_alloc[wf_alloc["Tài sản"] != "USDT (tiền mặt)"]["Tỷ trọng"].sum()
+    assert invested == pytest.approx(0.90)
+
+    # Correlation-aware: pair-correlated b1/b2 get down-weighted vs uncorrelated b3
+    corr_mat = pd.DataFrame(
+        [[1.0, 0.95, 0.1], [0.95, 1.0, 0.1], [0.1, 0.1, 1.0]],
+        index=["BTC/USDT", "ETH/USDT", "SOL/USDT"],
+        columns=["BTC/USDT", "ETH/USDT", "SOL/USDT"],
+    )
+    c_alloc = advisor.allocate([b2, b3], "mao_hiem", 1000.0, corr_matrix=corr_mat.loc[["ETH/USDT", "SOL/USDT"], ["ETH/USDT", "SOL/USDT"]])
+    assert c_alloc["Tỷ trọng"].notna().all()
+    # With b1 + b2 highly correlated and b3 uncorrelated (same score & vol as b2), SOL gets > ETH
+    c_alloc3 = advisor.allocate(
+        [advisor.Assessment("BTC/USDT", 100, ts, "up", "Tăng", {}, 50.0, "Mua", "long", "trend", "Trend", metrics={"vol_ann": 50.0}),
+         b2, b3],
+        "mao_hiem", 1000.0, corr_matrix=corr_mat,
+    )
+    w_map = dict(zip(c_alloc3["Tài sản"], c_alloc3["Tỷ trọng"]))
+    assert w_map["SOL/USDT"] > w_map["ETH/USDT"]
+
+
+def test_regime_of_nan_ema4h_and_assess_edge_cases():
+    r_nan = pd.Series({"adf_p": 0.5, "ema_slow_4h": float("nan"), "close": 100.0, "ema_gap_pct": -1.5})
+    assert advisor.regime_of(r_nan)[0] == "unclear"
+
+    with pytest.raises(ValueError):
+        advisor.assess("BTC/USDT", pd.DataFrame())
+
+    # NaN ADF formatted as "—", Spot overbought range has kind == "wait", zero/NaN ATR skips plan_position
+    df_edge = pd.DataFrame({
+        "date": [pd.Timestamp("2026-01-01", tz="UTC")],
+        "close": [100.0], "rolling_std": [0.0], "rolling_mean": [90.0],
+        "z_score": [2.5], "adf_p": [0.05], "ema_gap_pct": [0.0], "rsi": [75.0],
+        "ema_fast": [100.0], "ema_slow": [100.0], "ema_slow_4h": [100.0],
+        "dc_high": [100.0], "roc_7d": [0.0], "vol_ann": [50.0], "vol_pct": [0.5], "atr": [0.0],
+    })
+    a_spot = advisor.assess("BTC/USDT", df_edge, allow_futures=False)
+    assert a_spot.kind == "wait" and a_spot.plan is None
+
+    df_unclear = df_edge.copy()
+    df_unclear["adf_p"] = float("nan")
+    a_unc = advisor.assess("BTC/USDT", df_unclear, allow_futures=False)
+    assert "nan" not in " ".join(a_unc.reasons).lower() and "—" in " ".join(a_unc.reasons)

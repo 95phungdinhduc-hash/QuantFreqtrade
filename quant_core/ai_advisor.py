@@ -11,10 +11,13 @@ Nếu không có API key hoặc mọi model đều lỗi -> trả về None, h�
 
 from __future__ import annotations
 
+import math
+import time
+
 from quant_core import settings
 
 # Model dự phòng (thử theo thứ tự nếu model chính lỗi). Sửa danh sách này khi Google đổi tên model.
-FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite"]
 
 _client = None
 
@@ -54,12 +57,16 @@ def _generate(prompt: str, max_tokens: int, temperature: float, timeout_ms: int)
 
     models = list(dict.fromkeys([settings.GEMINI_MODEL, *FALLBACK_MODELS]))
     truncated: str | None = None
+    deadline = time.monotonic() + timeout_ms / 1000.0
     for model in models:
+        rem_ms = int((deadline - time.monotonic()) * 1000)
+        if rem_ms <= 500:
+            break
         try:
             resp = client.models.generate_content(
                 model=model, contents=prompt,
                 config=types.GenerateContentConfig(max_output_tokens=max_tokens, temperature=temperature,
-                                                   http_options=types.HttpOptions(timeout=timeout_ms)))
+                                                   http_options=types.HttpOptions(timeout=min(timeout_ms, rem_ms))))
             text = _clean(resp.text or "")
             finish = str(getattr(resp.candidates[0], "finish_reason", "") if resp.candidates else "")
             if text and "MAX_TOKENS" in finish:
@@ -97,7 +104,7 @@ Không hứa hẹn lợi nhuận, không bịa số liệu ngoài bảng. Dòng 
 def analyze(sym: str, timeframe: str, price: float, z_score: float, ema_fast: float,
             ema_slow: float, adf_p: float, session: str, sentiment: str,
             ft_context: str = "") -> str | None:
-    gap = (ema_fast - ema_slow) / ema_slow * 100
+    gap = (ema_fast - ema_slow) / ema_slow * 100 if (math.isfinite(ema_slow) and ema_slow > 0) else 0.0
     prompt = f"""
 Bạn là chuyên gia Quant Trading. Phân tích nhanh cặp {sym} (khung {timeframe}):
 - Giá hiện tại: {price:.4f}

@@ -21,6 +21,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -1035,7 +1036,7 @@ with t_risk:
                "Bot Freqtrade dùng chung mức rủi ro này.")
     ci, cr = st.columns([1, 2], gap="large")
     with ci:
-        cap_in = st.number_input("Tổng vốn (USDT)", min_value=10.0, value=capital, step=100.0,
+        cap_in = st.number_input("Tổng vốn (USDT)", min_value=settings.MIN_CAPITAL, value=capital, step=100.0,
                                  help="Vốn dùng để TÍNH TOÁN trên dashboard (quy mô lệnh, số tiền mất nếu sai). "
                                       "Bot tự tính theo số dư ví của nó — nên đặt bằng vốn của bot để số liệu khớp.")
         bot_cap, bot_cap_src = bot_capital()
@@ -1046,11 +1047,13 @@ with t_risk:
                 settings.save_user_settings(round(bot_cap, 2), risk_pct)
                 st.rerun()
         risk_in = st.slider("Rủi ro tối đa mỗi lệnh (%)", 0.5, 5.0, float(risk_pct), 0.5,
-                            help="% vốn chấp nhận mất nếu một lệnh chạm cắt lỗ. Lưu ngay — cả 4 bot dùng cho lệnh "
-                                 "tiếp theo. Người mới nên 0,5–1,5%.")
-        if (cap_in, risk_in) != (capital, risk_pct):
+                            help="% vốn chấp nhận mất nếu một lệnh chạm cắt lỗ. Bấm nút lưu bên dưới để áp dụng "
+                                 "cho các bot. Người mới nên 0,5–1,5%.")
+        if st.button("Lưu cấu hình vốn & rủi ro", width="stretch", type="primary",
+                     disabled=(cap_in, risk_in) == (capital, risk_pct)):
             settings.save_user_settings(cap_in, risk_in)
-            st.toast("Đã lưu — bot Freqtrade sẽ dùng mức rủi ro này cho lệnh tiếp theo.", icon="✅")
+            st.toast("Đã lưu — bot Freqtrade & alert bot sẽ dùng mức vốn/rủi ro này.", icon="✅")
+            st.rerun()
         direction = st.segmented_control("Hướng", ["🟢 Long", "🔴 Short"], default="🟢 Long",
                                          help="Long = mua, lời khi giá lên. Short = bán khống, lời khi giá xuống "
                                               "(chỉ làm được trên Futures).") or "🟢 Long"
@@ -1180,6 +1183,29 @@ def control_panel():
                "nhận tín hiệu của alert bot để bạn tự đặt lệnh. Bot tắt bất thường tự bật lại sau tối đa 5 phút.")
 
 
+def is_safe_local_api_url(url: str | None) -> bool:
+    """Chỉ cho phép http://127.0.0.1:<port> hoặc http://localhost:<port> để tránh lộ Basic Auth."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        p = urlparse(url.strip())
+        port = p.port
+    except ValueError:
+        return False
+    return (
+        p.scheme == "http"
+        and p.hostname in ("127.0.0.1", "localhost")
+        and p.username is None
+        and p.password is None
+        and port is not None
+        and 1 <= port <= 65535
+        and p.path in ("", "/")
+        and not p.params
+        and not p.query
+        and not p.fragment
+    )
+
+
 with t_bot:
     control_panel()
     ui.section("🤖 Bot Freqtrade đang chạy", "Tự làm mới mỗi 30 giây.")
@@ -1196,6 +1222,9 @@ with t_bot:
 
     @st.fragment(run_every=30)
     def bot_panel():
+        if not is_safe_local_api_url(api_url):
+            st.error("Địa chỉ API không hợp lệ — chỉ cho phép http://127.0.0.1:<port> hoặc http://localhost:<port>.")
+            return
         client = FreqtradeClient(url=api_url)
         if not client.ping():
             ui.empty_state("🛌", "Bot chưa chạy",

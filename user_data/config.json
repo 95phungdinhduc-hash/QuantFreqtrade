@@ -5,7 +5,7 @@
     "stake_currency": "USDT",
     "stake_amount": "unlimited",
     "tradable_balance_ratio": 0.99,
-    "fiat_display_currency": "USD",
+    "fiat_display_currency": "",
     "timeframe": "1h",
     "dry_run": true,
     "dry_run_wallet": 1000,
@@ -20,7 +20,9 @@
         "market_filter": true,
         "capital": {"total_usdt": 1000, "split": {"hybrid": 0.4, "breakout": 0.3, "dca": 0.3}},
         "max_total_open": 4,
-        "one_bot_per_pair": true
+        "one_bot_per_pair": true,
+        "max_correlated_open": 2,
+        "corr_threshold": 0.8
     },
     "order_types": {
         "entry": "limit",
@@ -28,7 +30,7 @@
         "emergency_exit": "market",
         "force_exit": "market",
         "force_entry": "market",
-        "stoploss": "limit",
+        "stoploss": "market",
         "stoploss_on_exchange": true,
         "stoploss_on_exchange_interval": 60,
         "stoploss_on_exchange_limit_ratio": 0.99
@@ -81,5 +83,6 @@
     "dataformat_ohlcv": "feather",
     "initial_state": "running",
     "force_entry_enable": false,
-    "internals": {"process_throttle_secs": 5}
+    "internals": {"process_throttle_secs": 5},
+    "db_url": "sqlite:///user_data/tradesv3.hybrid.dryrun.sqlite"
 }

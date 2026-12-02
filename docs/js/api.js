@@ -104,15 +104,36 @@ export function scoreText(text) {
 /** Tổng điểm thị trường = số tin tốt − số tin xấu — giống news_sentiment_score */
 export const newsSentiment = items => items.reduce((s, i) => s + Math.sign(i.score), 0);
 
+export function safeHttpUrl(url) {
+  if (typeof url !== 'string') return '';
+  const s = url.trim();
+  if (!/^https?:\/\//i.test(s)) return '';
+  try {
+    const u = new URL(s);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : '';
+  } catch {
+    return '';
+  }
+}
+
+export function parsePubDate(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s) return '';
+  const norm = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? s.replace(' ', 'T') + 'Z' : s;
+  const ms = Date.parse(norm);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+}
+
 /** 8 tin mới nhất mỗi nguồn, đã chấm điểm (tiêu đề + 200 ký tự tóm tắt, giống bot) */
 export async function liveNews(perFeed = 8) {
   const res = await Promise.allSettled(Object.entries(FEEDS).map(async ([source, url]) => {
     const d = await getJSON(`https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(url)}`, 15000);
     if (d.status !== 'ok') throw new Error(d.message || 'rss2json lỗi');
-    return d.items.slice(0, perFeed).map(e => ({
-      source, title: e.title, link: e.link,
-      published: e.pubDate ? new Date(e.pubDate.replace(' ', 'T') + 'Z').toISOString() : '',
-      score: scoreText(`${e.title} ${(e.description || '').slice(0, 200)}`),
+    return (d.items || []).slice(0, perFeed).map(e => ({
+      source, title: e.title, link: safeHttpUrl(e.link),
+      published: parsePubDate(e.pubDate),
+      score: scoreText(`${e.title || ''} ${(e.description || '').slice(0, 200)}`),
     }));
   }));
   const items = res.flatMap(r => r.status === 'fulfilled' ? r.value : []);

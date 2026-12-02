@@ -62,34 +62,38 @@ def label_for(score: int) -> str:
     return "⚪ Trung lập (Neutral)"
 
 
-def fetch_news(per_feed: int = 8, timeout: int = 10) -> list[dict]:
-    """Kéo tin RSS và chấm điểm từng bài."""
-    import socket
+def _strip_html(text: str) -> str:
+    import html
+    import re
 
+    return re.sub(r"<[^>]+>", " ", html.unescape(text or "")).strip()
+
+
+def fetch_news(per_feed: int = 8, timeout: int = 10) -> list[dict]:
+    """Kéo tin RSS và chấm điểm từng bài (dùng requests timeout thay vì socket.setdefaulttimeout)."""
     import feedparser
+    import requests
 
     items: list[dict] = []
-    old_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(timeout)
-    try:
-        for source, url in FEEDS.items():
-            try:
-                parsed = feedparser.parse(url)
-                for entry in parsed.entries[:per_feed]:
-                    summary = entry.get("summary", "")[:200]
-                    s = score_text(entry.title + " " + summary)
-                    items.append({
-                        "source": source,
-                        "title": entry.title,
-                        "link": entry.get("link", ""),
-                        "published": entry.get("published", "Mới cập nhật"),
-                        "score": s,
-                        "sentiment": label_for(s),
-                    })
-            except Exception:
-                continue
-    finally:
-        socket.setdefaulttimeout(old_timeout)
+    for source, url in FEEDS.items():
+        try:
+            resp = requests.get(url, timeout=timeout, headers={"User-Agent": "QuantFreqtrade/1.0"})
+            resp.raise_for_status()
+            parsed = feedparser.parse(resp.content)
+            for entry in parsed.entries[:per_feed]:
+                title = _strip_html(entry.get("title", ""))
+                summary = _strip_html(entry.get("summary", ""))[:200]
+                s = score_text(f"{title} {summary}")
+                items.append({
+                    "source": source,
+                    "title": entry.get("title", ""),
+                    "link": entry.get("link", ""),
+                    "published": entry.get("published", "Mới cập nhật"),
+                    "score": s,
+                    "sentiment": label_for(s),
+                })
+        except Exception:
+            continue
     return items
 
 
@@ -118,20 +122,31 @@ def market_filter_enabled() -> bool:
         return True
 
 
-def btc_regime() -> dict | None:
+def btc_regime(max_age_days: float = 3.0) -> dict | None:
     """
-    {"up": bool, "close", "sma", "gap" (% so với SMA), "date"} hoặc None nếu thiếu dữ liệu.
+    {"up": bool, "close", "sma", "gap" (% so với SMA), "date"} hoặc None nếu thiếu/quá hạn dữ liệu.
     Ưu tiên nến ngày trực tiếp từ Binance, mất mạng thì dùng dữ liệu đã tải.
     """
+    import numpy as np
+    import pandas as pd
+
     from quant_core.data import fetch_live_ohlcv, load_ohlcv
 
+    used_fallback = False
     try:
         d = fetch_live_ohlcv("BTC/USDT", "1d", limit=MARKET_SMA + 60).iloc[:-1]  # bỏ nến đang chạy
     except Exception:
+        used_fallback = True
         d = load_ohlcv("BTC/USDT", "1d")
     if d is None or len(d) < MARKET_SMA:
         return None
+    if used_fallback:
+        last_dt = pd.to_datetime(d["date"].iloc[-1], utc=True, errors="coerce")
+        if pd.isna(last_dt) or (pd.Timestamp.now(tz="UTC") - last_dt) > pd.Timedelta(days=max_age_days):
+            return None
     close = float(d["close"].iloc[-1])
     sma = float(d["close"].rolling(MARKET_SMA).mean().iloc[-1])
+    if not (np.isfinite(close) and np.isfinite(sma) and sma > 0):
+        return None
     return {"up": close > sma, "close": close, "sma": sma, "gap": (close / sma - 1) * 100,
             "date": d["date"].iloc[-1]}

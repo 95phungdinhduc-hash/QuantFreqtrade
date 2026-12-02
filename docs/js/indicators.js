@@ -7,7 +7,7 @@ export const ADF_THRESHOLD = 0.20;           // ADF p < 0.20 -> đi ngang
 export const Z_ENTRY = 2.0;                  // dashboard: tín hiệu Mean Reversion
 export const TREND_GAP = 1.0;                // dashboard: EMA lệch >= 1% -> xu hướng rõ
 export const MODERATE_Z = 2.0, STRONG_Z = 2.5;       // alert bot
-export const MODERATE_GAP = 1.5, STRONG_GAP = 2.5;   // alert bot
+export const MODERATE_GAP = 1.0, STRONG_GAP = 2.5;   // alert bot (khớp TREND_GAP)
 export const TAKER_FEE = 0.0005;             // phí taker Binance Futures
 export const DEFAULT_MIN_NOTIONAL = 21;      // dự phòng khi không đọc được từ sàn
 export const MARKET_SMA = 200;               // bộ lọc thị trường: BTC so với SMA200 ngày
@@ -63,15 +63,20 @@ export function rsi(close, period = 14) {
   const gain = close.map((c, i) => i === 0 ? NaN : Math.max(c - close[i - 1], 0));
   const loss = close.map((c, i) => i === 0 ? NaN : Math.max(close[i - 1] - c, 0));
   const g = ewm(gain, 1 / period), l = ewm(loss, 1 / period);
-  return g.map((gv, i) => !fin(l[i]) ? NaN : l[i] === 0 ? 100 : 100 - 100 / (1 + gv / l[i]));
+  return g.map((gv, i) => {
+    if (!fin(gv) || !fin(l[i])) return NaN;
+    if (gv === 0 && l[i] === 0) return 50;
+    return l[i] === 0 ? 100 : 100 - 100 / (1 + gv / l[i]);
+  });
 }
 
 export function sma(a, w) { return rollingMean(a, w); }
 
 /* ------------------------------------------------------------------ ADF (giống statsmodels adfuller, autolag AIC) */
-/** OLS bằng phân rã QR Householder: trả về hệ số, sai số chuẩn và tổng bình phương phần dư */
-function ols(X, y) {
+/** OLS bằng phân rã QR Householder: trả về hệ số, sai số chuẩn và tổng bình phương phần dư (null nếu suy biến) */
+export function ols(X, y) {
   const n = X.length, k = X[0].length;
+  if (n <= k) return null;
   const A = X.map(r => r.slice()), b = y.slice();
   for (let j = 0; j < k; j++) {
     let norm = 0;
@@ -99,6 +104,7 @@ function ols(X, y) {
   // R beta = (Q'y)[0:k]
   const beta = new Array(k).fill(0);
   for (let i = k - 1; i >= 0; i--) {
+    if (Math.abs(A[i][i]) < 1e-12) return null;
     let s = b[i];
     for (let c = i + 1; c < k; c++) s -= A[i][c] * beta[c];
     beta[i] = s / A[i][i];
@@ -164,12 +170,14 @@ export function adfPvalue(values) {
   for (let L = 0; L <= maxlag; L++) {
     const { X, y } = design(L, maxlag);
     const r = ols(X, y);
+    if (!r || r.ssr <= 0) continue;
     const llf = -r.n / 2 * (Math.log(2 * Math.PI) + Math.log(r.ssr / r.n) + 1);
     const aic = -2 * llf + 2 * r.k;
     if (aic < bestAic) { bestAic = aic; best = L; }
   }
   const { X, y } = design(best, best);
   const r = ols(X, y);
+  if (!r || !fin(r.se[1]) || r.se[1] === 0) return NaN;
   return mackinnonP(r.beta[1] / r.se[1]);
 }
 
@@ -206,24 +214,41 @@ export function addIndicators(candles, { window = 50, emaFast = 20, emaSlow = 50
 }
 
 /* ------------------------------------------------------------------ quản lý vốn (risk.plan_position) */
+const zeroPlan = entry => ({
+  entry: fin(entry) ? entry : 0, stopLoss: 0, takeProfit: 0, riskUsd: 0, positionUsd: 0,
+  coinAmount: 0, stopDistPct: 0, rr: 0, leverageNeeded: 1,
+});
+
 export function planPosition({ capital, riskPct, entry, std, mean = null, isLong = true,
-                               slMult = 1.0, tpMult = 1.5, minNotional = 0 }) {
+                               slMult = 1.0, tpMult = 1.5, minNotional = 0, feePct = 0 }) {
+  if (!(fin(entry) && entry > 0 && fin(capital) && capital >= 0 && fin(riskPct) && riskPct >= 0 &&
+        fin(std) && std > 0 && fin(slMult) && slMult > 0 && fin(tpMult) && tpMult > 0)) {
+    return zeroPlan(entry);
+  }
+  const useMean = mean != null && fin(mean) && mean > 0;
   let sl, tp;
   if (isLong) {
-    sl = entry - slMult * std; tp = entry + tpMult * std;
-    if (mean != null) tp = Math.max(mean, tp);
+    sl = Math.max(entry * 0.01, entry - slMult * std);
+    tp = entry + tpMult * std;
+    if (useMean) tp = Math.max(mean, tp);
   } else {
-    sl = entry + slMult * std; tp = entry - tpMult * std;
-    if (mean != null) tp = Math.min(mean, tp);
+    sl = entry + slMult * std;
+    tp = Math.max(entry * 0.01, entry - tpMult * std);
+    if (useMean) tp = Math.max(entry * 0.01, Math.min(mean, tp));
   }
+  const stopDist = Math.abs(entry - sl) / entry;
+  if (!fin(stopDist) || stopDist <= 0) return zeroPlan(entry);
+  const fee = fin(feePct) && feePct > 0 ? feePct : 0;
+  const minNot = fin(minNotional) && minNotional > 0 ? minNotional : 0;
+  const effectiveStop = stopDist + fee;
   const riskUsd = capital * riskPct / 100;
-  const stopDist = entry > 0 ? Math.abs(entry - sl) / entry : 0;
-  let position = stopDist > 0 ? riskUsd / stopDist : 0;
-  position = Math.max(position, minNotional);
-  const rr = Math.abs(entry - sl) > 0 ? Math.abs(tp - entry) / Math.abs(entry - sl) : 0;
+  const position = Math.max(riskUsd / effectiveStop, minNot);
+  const rewardDist = Math.abs(tp - entry) / entry;
+  const netReward = fee > 0 ? Math.max(0, rewardDist - fee) : rewardDist;
+  const rr = effectiveStop > 0 ? netReward / effectiveStop : 0;
   return {
-    entry, stopLoss: sl, takeProfit: tp, riskUsd: position * stopDist, positionUsd: position,
-    coinAmount: entry > 0 ? position / entry : 0, stopDistPct: stopDist, rr,
+    entry, stopLoss: sl, takeProfit: tp, riskUsd: position * effectiveStop, positionUsd: position,
+    coinAmount: position / entry, stopDistPct: stopDist, rr,
     leverageNeeded: capital > 0 ? Math.max(1, Math.round(position / capital * 10) / 10) : 1,
   };
 }
@@ -231,11 +256,11 @@ export function planPosition({ capital, riskPct, entry, std, mean = null, isLong
 /* ------------------------------------------------------------------ tín hiệu */
 /** Giống alert_bot.pick_signal (legacy=False). null = không có tín hiệu */
 export function pickSignal(r) {
-  const ranging = r.adf < ADF_THRESHOLD;   // NaN -> false, giống Python
-  if (ranging && Math.abs(r.z) >= MODERATE_Z)
+  const ranging = fin(r.adf) && r.adf < ADF_THRESHOLD;
+  if (ranging && fin(r.z) && Math.abs(r.z) >= MODERATE_Z)
     return { strategy: 'Mean Reversion', isLong: r.z < 0, strong: Math.abs(r.z) >= STRONG_Z,
              slMult: 2.0, tpMult: 1.5, useMean: true, leverage: Math.abs(r.z) >= 3 ? 5 : 2 };
-  if (!ranging && Math.abs(r.gap) >= MODERATE_GAP)
+  if (!ranging && fin(r.gap) && Math.abs(r.gap) >= MODERATE_GAP)
     return { strategy: 'Trend Following', isLong: r.gap > 0, strong: Math.abs(r.gap) >= STRONG_GAP,
              slMult: 2.0, tpMult: 3.0, useMean: false, leverage: 3 };
   return null;
@@ -249,6 +274,7 @@ export function btcRegime(dailyCandles) {
   const close = dailyCandles.map(k => k.c);
   const s = sma(close, MARKET_SMA);
   const c = close.at(-1), m = s.at(-1);
+  if (!fin(c) || !fin(m) || m <= 0) return null;
   return { up: c > m, close: c, sma: m, gap: (c / m - 1) * 100, t: dailyCandles.at(-1).t };
 }
 
@@ -275,7 +301,7 @@ export function buildPlan(r, sig, { capital, riskPct, minNotional = DEFAULT_MIN_
   if (spotUsd > capital) { spotUsd = capital; spotCapped = true; }
   return {
     plan, fplan, leverage,
-    spot: sig.isLong ? { usd: spotUsd, qty: spotUsd / r.c, capped: spotCapped,
+    spot: sig.isLong ? { usd: spotUsd, qty: r.c > 0 ? spotUsd / r.c : 0, capped: spotCapped,
                          maxLoss: spotCapped ? capital * plan.stopDistPct : plan.riskUsd } : null,
     margin: fplan.positionUsd / leverage,
     fee2way: fplan.positionUsd * TAKER_FEE * 2,
@@ -328,16 +354,18 @@ export function valueAtRisk(returns, level = 0.95) {
   return [v, tail.length ? tail.reduce((s, x) => s + x, 0) / tail.length : v];
 }
 
-/** Hệ số tương quan Pearson trên các cặp giá trị cùng có số */
+/** Hệ số tương quan Pearson trên các cặp giá trị cùng có số (giống pandas n >= 2) */
 export function corr(a, b) {
+  const len = Math.min(a.length, b.length);
   let n = 0, sa = 0, sb = 0;
-  for (let i = 0; i < a.length; i++) if (fin(a[i]) && fin(b[i])) { n++; sa += a[i]; sb += b[i]; }
-  if (n < 3) return NaN;
+  for (let i = 0; i < len; i++) if (fin(a[i]) && fin(b[i])) { n++; sa += a[i]; sb += b[i]; }
+  if (n < 2) return NaN;
   const ma = sa / n, mb = sb / n;
   let cov = 0, va = 0, vb = 0;
-  for (let i = 0; i < a.length; i++) if (fin(a[i]) && fin(b[i])) {
+  for (let i = 0; i < len; i++) if (fin(a[i]) && fin(b[i])) {
     cov += (a[i] - ma) * (b[i] - mb); va += (a[i] - ma) ** 2; vb += (b[i] - mb) ** 2;
   }
+  if (va <= 0 || vb <= 0) return NaN;
   return cov / Math.sqrt(va * vb);
 }
 
@@ -350,7 +378,7 @@ export function signalOf(r) {
       why: `Giá đang <b>quá bán</b> (Z = ${sgn(z)}σ) trong vùng đi ngang (ADF ${adf.toFixed(2)}) → kỳ vọng hồi về trung bình.` };
     if (z >= Z_ENTRY) return { ...base, kind: 'short', label: 'Short', act: true, isLong: false,
       why: `Giá đang <b>quá mua</b> (Z = ${sgn(z)}σ) trong vùng đi ngang → Spot: cân nhắc chốt lời · Futures: Short.` };
-    return { ...base, kind: 'wait', label: 'Chờ', act: false, progress: Math.abs(z) / Z_ENTRY,
+    return { ...base, kind: 'wait', label: 'Chờ', act: false, progress: fin(z) ? Math.abs(z) / Z_ENTRY : 0,
       need: `Z cần chạm ±${Z_ENTRY.toFixed(1)}σ`, now: `hiện ${sgn(z)}σ`,
       why: `Thị trường <b>đi ngang</b> (ADF ${adf.toFixed(2)}). Chờ giá lệch đủ xa khỏi trung bình.` };
   }
@@ -359,11 +387,11 @@ export function signalOf(r) {
     why: `EMA20 cao hơn EMA50 <b>${gap.toFixed(2)}%</b> → đánh thuận xu hướng tăng.` };
   if (gap < -TREND_GAP) return { ...base, kind: 'short', label: 'Xu hướng giảm', act: true, isLong: false,
     why: `EMA20 thấp hơn EMA50 <b>${Math.abs(gap).toFixed(2)}%</b> → đứng ngoài Spot, Futures có thể Short.` };
-  return { ...base, kind: 'wait', label: 'Đứng ngoài', act: false, progress: Math.abs(gap) / TREND_GAP,
+  return { ...base, kind: 'wait', label: 'Đứng ngoài', act: false, progress: fin(gap) ? Math.abs(gap) / TREND_GAP : 0,
     need: `EMA lệch cần ±${TREND_GAP.toFixed(1)}%`, now: `hiện ${sgn(gap)}%`,
     why: `Có xu hướng (ADF ${fin(adf) ? adf.toFixed(2) : '—'}) nhưng EMA20/50 chưa tách ra đủ rõ.` };
 }
-const sgn = v => (v >= 0 ? '+' : '') + v.toFixed(2);
+const sgn = v => fin(v) ? (v >= 0 ? '+' : '') + v.toFixed(2) : '—';
 
 /** Khuyến nghị 1 dòng cho Screener — giống dashboard regime_signal() */
 export function regimeSignal(r) {
@@ -382,7 +410,7 @@ export function signalMarkers(rows) {
   const buy = [], sell = [];
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i], zp = rows[i - 1].z;
-    if (!(r.adf < ADF_THRESHOLD)) continue;
+    if (!fin(r.adf) || r.adf >= ADF_THRESHOLD) continue;
     if (zp < -Z_ENTRY && r.z > zp) buy.push(i);
     if (zp > Z_ENTRY && r.z < zp) sell.push(i);
   }

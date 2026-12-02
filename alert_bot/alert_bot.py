@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -39,24 +41,30 @@ from quant_core.risk import plan_position  # noqa: E402
 
 ADF_THRESHOLD = 0.20
 MODERATE_Z, STRONG_Z = 2.0, 2.5
-MODERATE_GAP, STRONG_GAP = 1.5, 2.5
+MODERATE_GAP, STRONG_GAP = 1.0, 2.5
 
 TAKER_FEE = 0.0005          # phí taker Binance Futures (giống bản gốc)
 DEFAULT_MIN_NOTIONAL = 21.0  # dự phòng khi không đọc được từ sàn (giống bản gốc)
+EXCHANGE_REFRESH_SEC = 24 * 3600
 
 _last_sent: dict[str, float] = {}
 _exchange = None
+_exchange_loaded_at: float = 0.0
+_tg_session: requests.Session | None = None
 
 
 def min_notional(sym: str) -> float:
     """Giá trị lệnh tối thiểu của Binance Futures cho cặp `sym` (logic từ bản gốc)."""
-    global _exchange
+    global _exchange, _exchange_loaded_at
     try:
-        if _exchange is None:
+        now = time.time()
+        if _exchange is None or (now - _exchange_loaded_at) >= EXCHANGE_REFRESH_SEC:
             import ccxt
-            _exchange = ccxt.binance({"enableRateLimit": True, "timeout": 15000,
-                                      "options": {"defaultType": "future"}})
-            _exchange.load_markets()
+            ex = ccxt.binance({"enableRateLimit": True, "timeout": 15000,
+                               "options": {"defaultType": "future"}})
+            ex.load_markets()
+            _exchange = ex
+            _exchange_loaded_at = now
         market = _exchange.market(sym)
         val = (market.get("limits", {}).get("cost") or {}).get("min")
         if val is None:
@@ -69,22 +77,86 @@ def min_notional(sym: str) -> float:
         return DEFAULT_MIN_NOTIONAL
 
 
-def send_telegram(message: str, tag: str = "🔔 BÁO ĐỘNG", log_full: bool = True) -> None:
+def _get_tg_session() -> requests.Session:
+    global _tg_session
+    if _tg_session is None:
+        _tg_session = requests.Session()
+    return _tg_session
+
+
+def split_telegram_message(text: str, limit: int = 4000) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        cand = f"{cur}\n{line}" if cur else line
+        if len(cand) <= limit:
+            cur = cand
+            continue
+        if cur:
+            chunks.append(cur)
+            cur = ""
+        if len(line) <= limit:
+            cur = line
+        else:
+            for i in range(0, len(line), limit):
+                part = line[i:i + limit]
+                if i + limit < len(line):
+                    chunks.append(part)
+                else:
+                    cur = part
+    if cur:
+        chunks.append(cur)
+    return chunks or [text[:limit]]
+
+
+def _tg_post(method: str, payload: dict, http_timeout: float = 15, max_attempts: int = 3) -> requests.Response:
+    url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/{method}"
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            r = _get_tg_session().post(url, json=payload, timeout=http_timeout)
+            if r.status_code == 429 and attempt < max_attempts - 1:
+                try:
+                    retry_after = float(r.json().get("parameters", {}).get("retry_after", 1))
+                except Exception:
+                    retry_after = 1.0
+                time.sleep(min(max(retry_after, 0.1), 30.0))
+                continue
+            return r
+        except requests.RequestException as e:
+            last_exc = e
+            if attempt < max_attempts - 1:
+                time.sleep(min(2 ** attempt, 5))
+    assert last_exc is not None
+    raise last_exc
+
+
+def send_telegram(message: str, tag: str = "🔔 BÁO ĐỘNG", log_full: bool = True) -> bool:
     now_vn = datetime.now(market_context.VN_TZ).strftime("%H:%M:%S - %d/%m/%Y")
     full = f"{message}\n\n🕒 *Thời gian gửi:* `{now_vn}`"
     print(f"\n[{tag}]\n{full}\n" if log_full else f"  [{tag}] {message.splitlines()[0][:80]}")
     if not (settings.TELEGRAM_BOT_TOKEN and settings.TELEGRAM_CHAT_ID):
         print("  (chưa cấu hình TELEGRAM_BOT_TOKEN trong .env -> chỉ in ra màn hình)")
-        return
+        return False
     try:
-        r = requests.post(f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
-                          json={"chat_id": settings.TELEGRAM_CHAT_ID, "text": full,
-                                "parse_mode": "Markdown"}, timeout=10)
-        if r.status_code != 200:  # Markdown lỗi -> gửi lại dạng thường
-            requests.post(f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
-                          json={"chat_id": settings.TELEGRAM_CHAT_ID, "text": full}, timeout=10)
+        for chunk in split_telegram_message(full):
+            r = _tg_post("sendMessage", {"chat_id": settings.TELEGRAM_CHAT_ID, "text": chunk,
+                                         "parse_mode": "Markdown"}, http_timeout=10)
+            if r.status_code == 429:
+                print("  [!] Gửi Telegram bị giới hạn tốc độ (HTTP 429)")
+                return False
+            if r.status_code != 200:  # Markdown lỗi -> gửi lại dạng thường
+                r = _tg_post("sendMessage", {"chat_id": settings.TELEGRAM_CHAT_ID, "text": chunk},
+                             http_timeout=10)
+                if r.status_code != 200:
+                    print(f"  [!] Gửi Telegram lỗi (HTTP {r.status_code}): {r.text[:200]}")
+                    return False
+        return True
     except Exception as e:
         print(f"  [!] Gửi Telegram lỗi: {e}")
+        return False
 
 
 def freqtrade_context(sym: str) -> str:
@@ -205,6 +277,8 @@ def analyze(sym: str, timeframe: str, window: int, legacy: bool, regime: dict | 
             if attempt == 2 or type(e).__name__ in ("BadSymbol", "BadRequest"):
                 raise
             time.sleep(3 * (attempt + 1))
+    if len(raw) > 1:
+        raw = raw.iloc[:-1].reset_index(drop=True)
     df = add_quant_indicators(raw, window=window)
     r = df.iloc[-1]
     price, z, gap, adf = r["close"], r["z_score"], r["ema_gap_pct"], r["adf_p"]
@@ -286,9 +360,11 @@ def scan(symbols: list[str], timeframe: str, window: int, cooldown_min: int,
         if d is None:
             continue
         try:
-            row["status"] = "sent"
             key = f"{sym}|{d['strategy']}|{d['is_long']}"
-            if time.time() - _last_sent.get(key, 0) < cooldown_min * 60:
+            now_ts = time.time()
+            last_map = load_state().get("last_sent", {})
+            last_ts = max(float(_last_sent.get(key, 0) or 0), float(last_map.get(key, 0) or 0))
+            if now_ts - last_ts < cooldown_min * 60:
                 print("     (đã báo gần đây, bỏ qua)")
                 continue
             ft_ctx = freqtrade_context(sym)
@@ -299,9 +375,10 @@ def scan(symbols: list[str], timeframe: str, window: int, cooldown_min: int,
                 sentiment = market_context.label_for(market_context.news_sentiment_score())
                 ai = ai_advisor.analyze(sym, timeframe, row["price"], row["z"], d["r"]["ema_fast"],
                                         d["r"]["ema_slow"], row["adf"], session, sentiment, ft_ctx)
-            send_telegram(signal_message(sym, timeframe, row, d, regime, ai, ft_ctx))
-            _last_sent[key] = time.time()
-            record_signal(sym, row["side"])
+            if send_telegram(signal_message(sym, timeframe, row, d, regime, ai, ft_ctx)):
+                row["status"] = "sent"
+                _last_sent[key] = now_ts
+                record_signal(sym, row["side"], now=now_ts, cooldown_key=key)
         except Exception as e:
             print(f"  [!] Lỗi {sym}: {e}")
     return regime, rows
@@ -324,18 +401,32 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
+    tmp_path = None
     try:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False))
+        fd, tmp_path = tempfile.mkstemp(dir=STATE_FILE.parent, prefix=f".{STATE_FILE.stem}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state, ensure_ascii=False))
+        os.replace(tmp_path, STATE_FILE)
+        tmp_path = None
     except Exception as e:
         print(f"  [!] Không ghi được {STATE_FILE.name}: {e}")
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
-def record_signal(sym: str, side: str, now: float | None = None) -> None:
+def record_signal(sym: str, side: str, now: float | None = None, cooldown_key: str | None = None) -> None:
     """Ghi lại tín hiệu đã gửi (giữ 48 giờ) để tin tóm tắt đếm được '24 giờ qua đã báo mấy lần'."""
     now = time.time() if now is None else now
     state = load_state()
     state["sent"] = [x for x in state.get("sent", []) if now - x[0] < 48 * 3600] + [[now, sym, side]]
+    if cooldown_key:
+        last_sent = {k: v for k, v in state.get("last_sent", {}).items() if now - float(v) < 48 * 3600}
+        last_sent[cooldown_key] = now
+        state["last_sent"] = last_sent
     save_state(state)
 
 
@@ -513,8 +604,19 @@ def trades_reply() -> str:
         futures = ":" in t["pair"]
         side = "🔴 SHORT" if t["short"] else "🟢 LONG"
         try:
-            cur = float(fetch_live_ohlcv(t["pair"].split(":")[0], "1m", limit=2,
-                                         market_type="futures" if futures else "spot")["close"].iloc[-1])
+            df_cur = None
+            for attempt in range(2):
+                try:
+                    df_cur = fetch_live_ohlcv(t["pair"].split(":")[0], "1m", limit=2,
+                                              market_type="futures" if futures else "spot")
+                    break
+                except Exception:
+                    if attempt == 1:
+                        raise
+                    time.sleep(1)
+            if df_cur is None or df_cur.empty or t["open"] <= 0:
+                raise ValueError("missing ohlcv")
+            cur = float(df_cur["close"].iloc[-1])
             pnl = (cur / t["open"] - 1) * (-1 if t["short"] else 1) * t["lev"] * 100
             now = f" → `{fmt_price(cur)}` · {'🟢' if pnl >= 0 else '🔴'} `{pnl:+.2f}%`"
         except Exception:
@@ -577,8 +679,7 @@ def handle_command(text: str, cfg: dict) -> str | None:
 
 
 def tg_api(method: str, http_timeout: float = 15, **params) -> dict:
-    r = requests.post(f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/{method}",
-                      json=params, timeout=http_timeout)
+    r = _tg_post(method, params, http_timeout=http_timeout)
     if r.status_code == 409:
         raise RuntimeError("409")
     r.raise_for_status()
@@ -593,17 +694,19 @@ def listen_commands(cfg: dict, max_age: int = 600) -> None:
         tg_api("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
     except Exception as e:
         print(f"  [!] Không cài được menu lệnh Telegram: {e}")
-    offset, warned = None, 0.0
+    offset, warned, backoff = None, 0.0, 5
     while True:
         try:
             res = tg_api("getUpdates", http_timeout=40, offset=offset, timeout=30, allowed_updates=["message"])
+            backoff = 5
         except Exception as e:
             if time.time() - warned > 1800:      # mất mạng / token đang bị chương trình khác đọc -> báo 30 phút/lần
                 hint = (" (token đang bị chương trình khác đọc tin — vd bot Hybrid bật Telegram)"
                         if str(e) == "409" else "")
                 print(f"  [!] Không đọc được tin nhắn Telegram: {e}{hint}")
                 warned = time.time()
-            time.sleep(15)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
             continue
         for u in res.get("result", []):
             offset = u["update_id"] + 1

@@ -111,11 +111,7 @@ def test_user_settings_roundtrip(tmp_path, monkeypatch):
 
 
 def test_alert_bot_follows_market_filter():
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "alert_bot"))
-    from alert_bot import market_allows, regime_line
+    from alert_bot.alert_bot import market_allows, regime_line
 
     down, up = {"up": False, "gap": -16.9}, {"up": True, "gap": 5.0}
     assert not market_allows(True, down) and market_allows(False, down)    # giảm: chặn Long, cho Short
@@ -125,11 +121,7 @@ def test_alert_bot_follows_market_filter():
 
 
 def test_alert_instructions_contain_steps_qty_and_pct():
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "alert_bot"))
-    from alert_bot import futures_instructions, spot_instructions
+    from alert_bot.alert_bot import futures_instructions, spot_instructions
 
     plan = plan_position(1000, 1.5, 60000, 600, None, is_long=True, sl_std_mult=2.0, tp_std_mult=3.0)
     spot = spot_instructions("BTC/USDT", 60000, plan, True, 1000)
@@ -232,12 +224,9 @@ def test_log_dedup_filter():
 
 
 def test_alert_morning_summary(tmp_path, monkeypatch):
-    import sys
     from datetime import datetime
-    from pathlib import Path
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "alert_bot"))
-    import alert_bot as ab
+    from alert_bot import alert_bot as ab
 
     down = {"up": False, "gap": -15.8}
     rows = [
@@ -258,8 +247,8 @@ def test_alert_morning_summary(tmp_path, monkeypatch):
     assert "Đi ngang" in lines[btc + 1] and "Z ≥ +2" in lines[btc + 1] and "SHORT" in lines[btc + 1]  # thị trường giảm -> chờ Short
     assert any(l.startswith("🔔 *ETH*") for l in lines) and "bị bộ lọc" in msg
     bnb = next(i for i, l in enumerate(lines) if "*BNB*" in l)
-    assert lines[bnb].startswith("🟡") and "24h" not in lines[bnb]          # gap -1.3% ≥ 75% của 1.5% -> gần tới
-    assert "Có xu hướng" in lines[bnb + 1] and "gap ≤ −1.5%" in lines[bnb + 1]
+    assert lines[bnb].startswith("🟡") and "24h" not in lines[bnb]          # gap -1.3% -> vượt ngưỡng 1.0%, chưa tới cảnh báo hoặc gần ngưỡng
+    assert "Có xu hướng" in lines[bnb + 1] and "gap ≤ −1%" in lines[bnb + 1]
     assert "XRP* — không lấy được" in msg
     assert "BTC 0 · ETH 2 · SOL 0 · BNB 0" in msg                           # SOL 30 giờ trước không tính
 
@@ -280,12 +269,9 @@ def test_alert_morning_summary(tmp_path, monkeypatch):
 
 
 def test_alert_telegram_commands(monkeypatch):
-    import sys
     import time as _time
-    from pathlib import Path
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "alert_bot"))
-    import alert_bot as ab
+    from alert_bot import alert_bot as ab
 
     cfg = {"pairs": ["BTC/USDT", "ETH/USDT"], "timeframe": "1h", "window": 50, "legacy": False,
            "use_filter": True, "summary_hour": 8}
@@ -340,3 +326,64 @@ def test_alert_telegram_commands(monkeypatch):
         pass
     assert calls[0][0] == "setMyCommands" and ("getUpdates", 4) in calls
     assert len(replies) == 1 and "Lệnh của alert bot" in replies[0][0] and replies[0][1]["tag"] == "💬 TRẢ LỜI"
+
+
+def test_adf_pvalue_filters_inf_without_warnings():
+    import warnings
+    from quant_core.indicators import adf_pvalue
+
+    rng = np.random.default_rng(7)
+    arr = np.append(100 + np.cumsum(rng.normal(0, 1, 40)), [np.inf, -np.inf])
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        p = adf_pvalue(arr)
+    assert np.isfinite(p)
+    assert not any("SingularMatrix" in str(w.category.__name__) for w in rec)
+
+
+def test_rolling_adf_handles_nat_and_degenerate_windows_and_log_price():
+    import warnings
+    from quant_core.indicators import rolling_adf_pvalue
+
+    rng = np.random.default_rng(11)
+    close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, 260))))
+    # Constant window in the middle [220..260) -> degenerate/NaN ADF must NOT be masked by ffill
+    flat_close = close.copy()
+    flat_close.iloc[40:] = 100.0
+    out = rolling_adf_pvalue(flat_close, window=200, step=12)
+    assert np.isnan(out.iloc[-1])
+
+    # NaT in dates must not emit RuntimeWarning
+    dates = pd.Series(pd.date_range("2026-01-01", periods=260, freq="1h", tz="UTC"))
+    dates.iloc[5] = pd.NaT
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        out_nat = rolling_adf_pvalue(close, window=200, step=12, dates=dates)
+    assert not any("invalid value encountered in cast" in str(w.message) for w in rec)
+    assert out_nat.notna().any()
+
+    # log_price option works cleanly
+    out_log = rolling_adf_pvalue(close, window=200, step=12, log_price=True)
+    assert out_log.dropna().between(0, 1).all()
+
+
+def test_rsi_flat_price_is_50_and_warmup_masking():
+    from quant_core.indicators import rsi
+
+    flat = rsi(pd.Series([100.0] * 30))
+    assert flat.iloc[-1] == pytest.approx(50.0)
+    up = rsi(pd.Series(np.arange(1.0, 31.0)))
+    assert up.iloc[-1] == pytest.approx(100.0)
+    warm = rsi(pd.Series(np.linspace(100, 120, 30)), period=14, min_periods=14)
+    assert warm.iloc[:14].isna().all() and warm.iloc[14:].notna().all()
+
+
+def test_add_quant_indicators_guards_zero_and_negative_close():
+    df = pd.DataFrame({
+        "date": pd.date_range("2026-01-01", periods=60, freq="1h", tz="UTC"),
+        "open": [10.0] * 60, "high": [11.0] * 60, "low": [9.0] * 60,
+        "close": [0.0] * 5 + [10.0] * 55, "volume": [1.0] * 60,
+    })
+    out = add_quant_indicators(df, with_adf=False)
+    assert not np.isinf(out["log_return"].dropna()).any()
+    assert not np.isinf(out["ema_gap_pct"].dropna()).any()

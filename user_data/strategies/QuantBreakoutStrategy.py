@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # để import quant_core
 
+import numpy as np
 from pandas import DataFrame
 
 from freqtrade.persistence import Trade
@@ -39,7 +40,7 @@ class QuantBreakoutStrategy(QuantRiskMixin, IStrategy):
     stoploss = -0.10              # trần an toàn; custom_stoploss luôn chặt hơn
     use_custom_stoploss = True
     process_only_new_candles = True
-    startup_candle_count = 250
+    startup_candle_count = 400
 
     # Chu kỳ kênh (cố định — nằm trong populate_indicators)
     dc_entry_period = 48
@@ -72,7 +73,8 @@ class QuantBreakoutStrategy(QuantRiskMixin, IStrategy):
         df = add_quant_indicators(dataframe)
         df["dc_high"], _ = donchian(df, self.dc_entry_period)
         _, df["dc_low_exit"] = donchian(df, self.dc_exit_period)
-        df["vol_ratio"] = df["volume"] / df["volume"].rolling(48).mean().shift(1)
+        vol_avg = df["volume"].rolling(48).mean().shift(1).replace(0, np.nan)
+        df["vol_ratio"] = df["volume"] / vol_avg
         return add_market_regime(self.dp, df, self.config, self.timeframe)
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
@@ -125,8 +127,9 @@ class QuantBreakoutStrategy(QuantRiskMixin, IStrategy):
             trade.set_custom_data("entry_atr", atr)
         initial = trade.open_rate - self.atr_init.value * atr
         trailing = (trade.max_rate or trade.open_rate) - self.atr_trail.value * atr
-        return stoploss_from_absolute(max(initial, trailing), current_rate, is_short=False,
-                                      leverage=trade.leverage)
+        sl_floor = trade.open_rate * (1 - abs(self.stoploss) / max(trade.leverage, 1.0))
+        sl_price = max(initial, trailing, sl_floor)
+        return stoploss_from_absolute(sl_price, current_rate, is_short=False, leverage=trade.leverage)
 
     def custom_exit(self, pair: str, trade: Trade, current_time: datetime, current_rate: float,
                     current_profit: float, **kwargs) -> str | None:

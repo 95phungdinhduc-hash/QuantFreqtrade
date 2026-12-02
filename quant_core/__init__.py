@@ -19,8 +19,13 @@ from quant_core.indicators import (
 )
 from quant_core.risk import (
     PositionPlan,
+    expectancy,
     half_kelly,
+    max_drawdown,
+    periods_per_year,
     plan_position,
+    sharpe_ratio,
+    sortino_ratio,
     value_at_risk,
 )
 
@@ -31,7 +36,12 @@ __all__ = [
     "rolling_adf_pvalue",
     "zscore",
     "PositionPlan",
+    "expectancy",
     "half_kelly",
+    "max_drawdown",
+    "periods_per_year",
     "plan_position",
+    "sharpe_ratio",
+    "sortino_ratio",
     "value_at_risk",
 ]

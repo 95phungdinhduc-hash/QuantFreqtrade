@@ -257,8 +257,16 @@ cmd_watchdog() {
         rm -f "$st/$s.bad"; continue
       fi
       port="$(svc_port "$s")"
-      body="$(curl -s -m 5 -u "${FREQTRADE__API_SERVER__USERNAME:-}:${FREQTRADE__API_SERVER__PASSWORD:-}" \
+      local resp code
+      resp="$(curl -s -m 5 -w $'\n%{http_code}' -u "${FREQTRADE__API_SERVER__USERNAME:-}:${FREQTRADE__API_SERVER__PASSWORD:-}" \
                "http://127.0.0.1:$port/api/v1/health" || true)"
+      code="${resp##*$'\n'}"
+      body="${resp%$'\n'*}"
+      if [[ "$code" == "401" || "$code" == "403" ]]; then
+        rm -f "$st/$s.bad"
+        echo "$(date '+%F %T') [!] $(svc_label "$s") trả HTTP $code (lệch user/password API trong .env) — không khởi động lại." >> "$LOGDIR/watchdog.log"
+        continue
+      fi
       ts="$(printf '%s' "$body" | grep -o '"last_process_ts":[0-9]*' | cut -d: -f2 || true)"
       if [[ -n "$ts" ]] && (( now - ts <= 600 )); then rm -f "$st/$s.bad"; continue; fi
       n=$(( $(cat "$st/$s.bad" 2>/dev/null || echo 0) + 1 ))
@@ -415,6 +423,17 @@ Cách dùng: ./run.sh <lệnh> [tham số thêm cho freqtrade]
 EOF
 }
 
+cmd_test() {
+  local rc=0
+  "$PY" -m pytest -q tests "$@" || rc=$?
+  if command -v node >/dev/null; then
+    node --test tests/web/ || rc=$?
+  else
+    echo "(bỏ qua kiểm thử web app: chưa cài Node)"
+  fi
+  return "$rc"
+}
+
 main() {
   local cmd="${1:-help}"; shift || true
   case "$cmd" in
@@ -426,8 +445,7 @@ main() {
       # Hệ thống này chỉ gửi tín hiệu để bạn TỰ đặt lệnh — không bao giờ tự giao dịch bằng tiền thật.
       export FREQTRADE__DRY_RUN=true
       case "$cmd" in
-        test)      "$PY" -m pytest -q tests "$@"
-                   if command -v node >/dev/null; then node --test tests/web/; else echo "(bỏ qua kiểm thử web app: chưa cài Node)"; fi ;;
+        test)      cmd_test "$@" ;;
         import)    "$PY" tools/import_legacy_db.py "$@" ;;
         web-data)
           "$PY" tools/export_web_data.py || exit 1
@@ -520,7 +538,7 @@ print(str(m[0]).replace(".meta.json",".zip") if m else "")')"
           FREQTRADE__TELEGRAM__ENABLED="${STRATEGY_TELEGRAM:-false}" \
           FREQTRADE__API_SERVER__LISTEN_PORT=$port FREQTRADE__BOT_NAME="QuantFreqtrade-$db" \
             "$FT" trade -c "$CFG" -s "$strat" --db-url "sqlite:///user_data/tradesv3.$db.dryrun.sqlite" "$@" ;;
-        dashboard) "$ROOT/.venv/bin/streamlit" run dashboard/app.py --server.port 8502 "$@" ;;
+        dashboard) "$ROOT/.venv/bin/streamlit" run dashboard/app.py --server.port 8502 --server.address 127.0.0.1 "$@" ;;
         alert)     "$PY" alert_bot/alert_bot.py "$@" ;;
         ui)        "$FT" install-ui ;;
         status)    cmd_status ;;

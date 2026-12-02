@@ -3,6 +3,7 @@
 import { ADF_THRESHOLD, Z_ENTRY, signalMarkers } from './indicators.js';
 import { BG, TEXT, TEXT2, MUTED, GRID, AXIS, SURFACE2, UP, DOWN, WARN, BLUE, ORANGE, AQUA, VIOLET, RED, SERIES, fmtPx } from './ui.js';
 
+// SRI integrity omitted: sandbox offline blocks fetching cdn.jsdelivr.net to verify exact SHA-384 hash.
 const SRC = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@4.1.1/plotly.min.js';
 const FONT = "Inter, system-ui, -apple-system, 'Segoe UI', sans-serif";
 let loading;
@@ -130,10 +131,10 @@ export function allocFigure(alloc) {
 
 /** Walk-forward: lãi/lỗ từng giai đoạn — heatmap đỏ/xanh */
 export function wfFigure(labels, ylab, z) {
-  const lim = Math.max(5, ...z.flat().map(Math.abs));
+  const lim = Math.max(5, ...z.flat().filter(Number.isFinite).map(Math.abs));
   return [[{ type: 'heatmap', z, x: labels, y: ylab, zmin: -lim, zmax: lim, xgap: 4, ygap: 4,
              colorscale: [[0, DOWN], [0.5, '#2a2f3a'], [1, UP]], showscale: false,
-             text: z.map(r => r.map(v => (v >= 0 ? '+' : '') + v.toFixed(1) + '%')), texttemplate: '%{text}',
+             text: z.map(r => r.map(v => Number.isFinite(v) ? (v >= 0 ? '+' : '') + v.toFixed(1) + '%' : '—')), texttemplate: '%{text}',
              textfont: { color: TEXT, size: 14 }, hovertemplate: '%{y} · %{x}: %{text}<extra></extra>' }],
           { height: 90 + 52 * ylab.length, yaxis: { autorange: 'reversed', automargin: true }, xaxis: { side: 'top' },
             margin: { l: 8, r: 8, t: 30, b: 8 } }];

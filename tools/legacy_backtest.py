@@ -21,19 +21,28 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from quant_core.data import load_ohlcv  # noqa: E402
-from quant_core.indicators import zscore  # noqa: E402
-
-CANDLES_PER_YEAR = {"15m": 4 * 24 * 365, "1h": 24 * 365, "4h": 6 * 365, "1d": 365}
+from quant_core.data import load_ohlcv
+from quant_core.indicators import zscore
+from quant_core.risk import max_drawdown, periods_per_year, sharpe_ratio
 
 
 def run(pair: str, timeframe: str, window: int, z_entry: float, z_exit: float, fee: float) -> dict:
+    periods_per_year(timeframe)  # validate timeframe early (raises ValueError on unknown)
     df = load_ohlcv(pair, timeframe)
     if df.empty:
         raise SystemExit(f"Không có dữ liệu {pair} {timeframe}. Chạy ./run.sh import hoặc download")
     df["return"] = df["close"].pct_change()
     df["z"] = zscore(df["close"], window)
     df = df.dropna().reset_index(drop=True)
+    if df.empty:
+        return {
+            "Cặp": pair,
+            "Số lệnh": 0,
+            "Lợi nhuận bot %": 0.0,
+            "Mua & giữ %": 0.0,
+            "Sharpe": 0.0,
+            "Max DD %": 0.0,
+        }
 
     pos, positions = 0, []
     for z in df["z"]:
@@ -46,15 +55,15 @@ def run(pair: str, timeframe: str, window: int, z_entry: float, z_exit: float, f
     df["trades"] = df["position"].diff().abs().fillna(0)
     df["strat"] = df["position"] * df["return"] - df["trades"] * fee
     equity = (1 + df["strat"]).cumprod()
-    dd = (equity - equity.cummax()) / equity.cummax()
-    ann = np.sqrt(CANDLES_PER_YEAR.get(timeframe, 24 * 365))
+    sr = sharpe_ratio(df["strat"], timeframe=timeframe)
+    mdd = max_drawdown(df["strat"])
     return {
         "Cặp": pair,
         "Số lệnh": int(df["trades"].sum() // 2),
         "Lợi nhuận bot %": round((equity.iloc[-1] - 1) * 100, 2),
         "Mua & giữ %": round(((1 + df["return"]).prod() - 1) * 100, 2),
-        "Sharpe": round(df["strat"].mean() / df["strat"].std() * ann, 2) if df["strat"].std() > 0 else 0,
-        "Max DD %": round(dd.min() * 100, 2),
+        "Sharpe": round(sr, 2) if np.isfinite(sr) else 0.0,
+        "Max DD %": round(mdd * 100, 2),
     }
 
 

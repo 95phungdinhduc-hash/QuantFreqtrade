@@ -17,12 +17,10 @@ Phiên bản Futures (có Short + đòn bẩy): QuantHybridFuturesStrategy ở c
 """
 
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # để import quant_core
-
-import logging
 
 from pandas import DataFrame, Series
 
@@ -37,13 +35,11 @@ from freqtrade.strategy import (
 )
 
 from quant_core.indicators import add_quant_indicators, ema
-from quant_core.strategy_common import (add_market_regime, market_informative_pairs, market_long_ok,
-                                          market_short_ok)
-
-logger = logging.getLogger(__name__)
+from quant_core.strategy_common import (QuantRiskMixin, add_market_regime, market_informative_pairs,
+                                          market_long_ok, market_short_ok)
 
 
-class QuantHybridStrategy(IStrategy):
+class QuantHybridStrategy(QuantRiskMixin, IStrategy):
     INTERFACE_VERSION = 3
 
     timeframe = "1h"
@@ -58,7 +54,7 @@ class QuantHybridStrategy(IStrategy):
     process_only_new_candles = True
     use_exit_signal = True
     exit_profit_only = False
-    startup_candle_count = 250
+    startup_candle_count = 400
 
     # ---- Tham số cố định (ảnh hưởng tới chỉ báo) ----
     z_window = 50
@@ -166,9 +162,13 @@ class QuantHybridStrategy(IStrategy):
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         ok = market_long_ok(dataframe, self.config)  # BTC dưới SMA200 ngày -> không mở Long mới
-        dataframe.loc[self._mean_rev_long(dataframe) & ok, ["enter_long", "enter_tag"]] = (1, "mean_rev")
+        mr_mask = self._mean_rev_long(dataframe) & ok
+        dataframe.loc[mr_mask, ["enter_long", "enter_tag"]] = (1, "mean_rev")
         if self.use_trend.value:
-            dataframe.loc[self._trend_long(dataframe) & ok, ["enter_long", "enter_tag"]] = (1, "trend")
+            trend_mask = self._trend_long(dataframe) & ok
+            if (mr_mask & trend_mask).any():
+                raise ValueError("Overlapping enter_tag signals between mean_rev and trend long")
+            dataframe.loc[trend_mask, ["enter_long", "enter_tag"]] = (1, "trend")
         return dataframe
 
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
@@ -193,14 +193,11 @@ class QuantHybridStrategy(IStrategy):
     def _sl_mult(self, tag: str | None) -> float:
         return self.sl_std_trend.value if tag == "trend" else self.sl_std_mean_rev.value
 
-    def _risk_pct(self) -> float:
-        qcfg = self.config.get("quant", {})
-        risk = float(qcfg.get("risk_pct", self.default_risk_pct))
-        if qcfg.get("sync_risk_from_dashboard") and self.dp.runmode.value in ("live", "dry_run"):
-            from quant_core.settings import get_user_settings
-
-            _, risk = get_user_settings(default_risk=risk)
-        return max(0.1, min(risk, 10.0))
+    def _clamp_sl_price(self, trade: Trade, sl_price: float) -> float:
+        max_dist = trade.open_rate * abs(self.stoploss) / max(trade.leverage, 1.0)
+        if trade.is_short:
+            return min(sl_price, trade.open_rate + max_dist)
+        return max(sl_price, trade.open_rate - max_dist)
 
     # ------------------------------------------------------------------ quản lý vốn
     def custom_stake_amount(self, pair: str, current_time: datetime, current_rate: float,
@@ -208,15 +205,11 @@ class QuantHybridStrategy(IStrategy):
                             leverage: float, entry_tag: str | None, side: str, **kwargs) -> float:
         candle = self._last_candle(pair)
         if candle is None or not candle["rolling_std"] > 0:
-            return proposed_stake
-        stop_dist = self._sl_mult(entry_tag) * candle["rolling_std"] / current_rate
-        stop_dist = min(max(stop_dist, 0.005), abs(self.stoploss))
-        capital = self.wallets.get_total_stake_amount() if self.wallets else proposed_stake
-        risk_usd = capital * self._risk_pct() / 100
-        stake = risk_usd / stop_dist / max(leverage, 1.0)  # stake = ký quỹ; notional = stake*leverage
-        if min_stake:
-            stake = max(stake, min_stake)  # "lách" min notional giống bản gốc
-        return min(stake, max_stake)
+            capital = self.wallets.get_total_stake_amount() if self.wallets else proposed_stake
+            return min(proposed_stake, self._single_trade_cap(capital, max_stake))
+        max_stop = abs(self.stoploss) / max(leverage, 1.0)
+        stop_dist = min(max(self._sl_mult(entry_tag) * candle["rolling_std"] / current_rate, 0.005), max_stop)
+        return self._risk_stake(stop_dist, proposed_stake, min_stake, max_stake, leverage)
 
     # ------------------------------------------------------------------ cắt lỗ động
     def custom_stoploss(self, pair: str, trade: Trade, current_time: datetime,
@@ -231,6 +224,7 @@ class QuantHybridStrategy(IStrategy):
             std = float(candle["rolling_std"])
             dist = self._sl_mult(trade.enter_tag) * std
             sl_price = trade.open_rate + dist if trade.is_short else trade.open_rate - dist
+            sl_price = self._clamp_sl_price(trade, sl_price)
             trade.set_custom_data("sl_price", sl_price)
             trade.set_custom_data("entry_std", std)
 
@@ -241,6 +235,7 @@ class QuantHybridStrategy(IStrategy):
             be = trade.open_rate - fee_pad if trade.is_short else trade.open_rate + fee_pad
             sl_price = min(sl_price, be) if trade.is_short else max(sl_price, be)
 
+        sl_price = self._clamp_sl_price(trade, sl_price)
         return stoploss_from_absolute(sl_price, current_rate, is_short=trade.is_short,
                                       leverage=trade.leverage)
 
@@ -261,44 +256,6 @@ class QuantHybridStrategy(IStrategy):
                 return "ema_cross"
         return None
 
-    # ------------------------------------------------------------------ bộ lọc tin tức (live)
-    _news_cache: tuple[datetime, int] | None = None
-
-    def bot_start(self, **kwargs) -> None:
-        from quant_core.logfilter import install_log_dedup
-
-        install_log_dedup()                        # gộp cảnh báo lặp lại khi mất mạng (log khỏi phình)
-
-    def confirm_trade_entry(self, pair: str, order_type: str, amount: float, rate: float,
-                            time_in_force: str, current_time: datetime, entry_tag: str | None,
-                            side: str, **kwargs) -> bool:
-        if self.dp.runmode.value not in ("live", "dry_run"):
-            return True
-        from quant_core.strategy_common import make_corr_fn, portfolio_allows
-
-        corr = make_corr_fn(self.dp, self.config, self.timeframe)
-        if not portfolio_allows(self.config, pair, side, corr_fn=corr):  # trần rủi ro chung giữa các bot
-            return False
-        if not self.config.get("quant", {}).get("news_filter", True):
-            return True
-        now = datetime.now(timezone.utc)
-        if self._news_cache is None or now - self._news_cache[0] > timedelta(minutes=15):
-            try:
-                from quant_core.market_context import news_sentiment_score
-
-                self._news_cache = (now, news_sentiment_score())
-            except Exception as e:
-                logger.warning("Không lấy được tin tức: %s", e)
-                self._news_cache = (now, 0)
-        score = self._news_cache[1]
-        if side == "long" and score <= self.news_block_score:
-            logger.info("Chặn lệnh LONG %s vì tin tức quá tiêu cực (score=%s)", pair, score)
-            return False
-        if side == "short" and score >= -self.news_block_score:
-            logger.info("Chặn lệnh SHORT %s vì tin tức quá tích cực (score=%s)", pair, score)
-            return False
-        return True
-
 
 class QuantHybridFuturesStrategy(QuantHybridStrategy):
     """
@@ -309,6 +266,7 @@ class QuantHybridFuturesStrategy(QuantHybridStrategy):
     """
 
     can_short = True
+    stoploss = -0.25  # ROE tối đa; đủ biên cho 2σ ở 3x–5x nhưng luôn chặn cứng theo leverage
     max_leverage = 5.0
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
@@ -331,9 +289,13 @@ class QuantHybridFuturesStrategy(QuantHybridStrategy):
             & (df["volume"] > 0)
         )
         ok_short = market_short_ok(df, self.config)  # chỉ Short khi thị trường chung đang giảm
-        dataframe.loc[mr_short & ok_short, ["enter_short", "enter_tag"]] = (1, "mean_rev_short")
+        mr_short_mask = mr_short & ok_short
+        dataframe.loc[mr_short_mask, ["enter_short", "enter_tag"]] = (1, "mean_rev_short")
         if self.use_trend.value:
-            dataframe.loc[trend_short & ok_short, ["enter_short", "enter_tag"]] = (1, "trend_short")
+            trend_short_mask = trend_short & ok_short
+            if (mr_short_mask & trend_short_mask).any():
+                raise ValueError("Overlapping enter_tag signals between mean_rev_short and trend_short")
+            dataframe.loc[trend_short_mask, ["enter_short", "enter_tag"]] = (1, "trend_short")
         return dataframe
 
     def _sl_mult(self, tag: str | None) -> float:

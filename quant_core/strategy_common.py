@@ -10,8 +10,11 @@ Giống hệt logic trong QuantHybridStrategy, tách ra để không phải ché
 
 from __future__ import annotations
 
+import fcntl
 import logging
+import math
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,8 +34,22 @@ def portfolio_dbs(dry_run: bool, root: Path = ROOT) -> list[Path]:
     return [f for f in files if ("dryrun" in f.name) == bool(dry_run)]
 
 
+@contextmanager
+def _portfolio_lock(dbs: list[Path]):
+    if not dbs:
+        yield
+        return
+    lock_path = dbs[0].parent / ".portfolio.lock"
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def open_positions(dbs: list[Path]) -> list[tuple[str, bool, str]]:
-    """[(coin gốc, is_short, tên database)] của mọi lệnh đang mở."""
+    """[(coin gốc, is_short, tên database)] của mọi lệnh đang mở. Lỗi đọc DB -> raise (fail closed)."""
     out: list[tuple[str, bool, str]] = []
     for f in dbs:
         try:
@@ -41,9 +58,9 @@ def open_positions(dbs: list[Path]) -> list[tuple[str, bool, str]]:
                 rows = con.execute("SELECT pair, is_short FROM trades WHERE is_open = 1").fetchall()
             finally:
                 con.close()
-        except Exception as e:  # database đang khởi tạo / khoá -> bỏ qua, không chặn bot
-            logger.debug("Không đọc được %s: %s", f.name, e)
-            continue
+        except Exception as e:
+            logger.warning("Không đọc được %s: %s", f.name, e)
+            raise
         out += [(str(pair).split("/")[0], bool(short), f.name) for pair, short in rows]
     return out
 
@@ -64,8 +81,14 @@ def make_corr_fn(dp, config: dict, timeframe: str, lookback: int = 720):
         if coin not in cache:
             try:
                 df = dp.get_pair_dataframe(f"{coin}/{stake}{suffix}", timeframe)
-                cache[coin] = None if df is None or df.empty else \
-                    np.log(df.set_index("date")["close"]).diff().tail(lookback)
+                if df is None or df.empty:
+                    cache[coin] = None
+                else:
+                    d = df.loc[df["close"].gt(0) & np.isfinite(df["close"])]
+                    d = d.loc[~d["date"].duplicated(keep="last")]
+                    ret = np.log(d.set_index("date")["close"]).diff().tail(lookback)
+                    ret = ret[np.isfinite(ret)]
+                    cache[coin] = None if ret.empty else ret
             except Exception:
                 cache[coin] = None
         return cache[coin]
@@ -75,7 +98,10 @@ def make_corr_fn(dp, config: dict, timeframe: str, lookback: int = 720):
         if ra is None or rb is None:
             return None
         c = pd.concat([ra, rb], axis=1, join="inner").dropna()
-        return float(c.iloc[:, 0].corr(c.iloc[:, 1])) if len(c) >= 48 else None
+        if len(c) < 48:
+            return None
+        val = float(c.iloc[:, 0].corr(c.iloc[:, 1]))
+        return val if np.isfinite(val) else None
 
     return corr
 
@@ -96,9 +122,15 @@ def portfolio_allows(config: dict, pair: str, side: str, dbs: list[Path] | None 
         return True
     want_short = side == "short"
     coin = pair.split("/")[0]
-    same_dir = [p for p in open_positions(dbs if dbs is not None else portfolio_dbs(config.get("dry_run", True)))
-                if p[1] == want_short]
     word = "SHORT" if want_short else "LONG"
+    target_dbs = dbs if dbs is not None else portfolio_dbs(config.get("dry_run", True))
+    try:
+        with _portfolio_lock(target_dbs):
+            positions = open_positions(target_dbs)
+    except Exception as e:
+        logger.warning("Chặn lệnh %s %s: lỗi đọc database danh mục (%s)", word, pair, e)
+        return False
+    same_dir = [p for p in positions if p[1] == want_short]
     if max_total and len(same_dir) >= max_total:
         logger.info("Chặn lệnh %s %s: các bot đã giữ %d lệnh %s (trần chung max_total_open = %d)",
                     word, pair, len(same_dir), word, max_total)
@@ -113,8 +145,9 @@ def portfolio_allows(config: dict, pair: str, side: str, dbs: list[Path] | None 
             if c == coin:
                 continue
             r = corr_fn(coin, c) if corr_fn else None
-            if r is None or r >= threshold:
-                linked.append(f"{c} {'?' if r is None else f'{r:.2f}'}")
+            if r is None or not math.isfinite(r) or r >= threshold:
+                label = "?" if r is None or not math.isfinite(r) else f"{r:.2f}"
+                linked.append(f"{c} {label}")
         if len(linked) >= max_corr:
             logger.info("Chặn lệnh %s %s: đã có %d lệnh %s trên coin tương quan cao (%s) — max_correlated_open = %d",
                         word, pair, len(linked), word, ", ".join(linked), max_corr)
@@ -147,22 +180,31 @@ def add_market_regime(dp, dataframe, config: dict, timeframe: str):
     """
     Thêm cột `market_up` (1 = BTC trên SMA200 ngày, 0 = dưới) vào DataFrame của mọi cặp.
     Dùng nến NGÀY ĐÃ ĐÓNG (merge_informative_pair dịch thời gian) -> không look-ahead.
-    Thiếu dữ liệu (chưa đủ 200 ngày) -> 1 (không chặn).
+    Thiếu dữ liệu khi market_filter bật -> NaN (fail closed: chặn cả Long lẫn Short).
     """
+    import numpy as np
     from freqtrade.strategy import merge_informative_pair
 
-    dataframe["market_up"] = 1.0
-    if not market_filter_on(config) or dp is None:
+    if not market_filter_on(config):
+        dataframe["market_up"] = 1.0
+        return dataframe
+    dataframe["market_up"] = np.nan
+    if dp is None:
+        logger.warning("Không có DataProvider để kiểm tra bộ lọc BTC %s — đứng ngoài", MARKET_TF)
         return dataframe
     inf = dp.get_pair_dataframe(market_pair(config), MARKET_TF)
     if inf is None or inf.empty:
+        logger.warning("Thiếu dữ liệu BTC %s (%s) — đứng ngoài", MARKET_TF, market_pair(config))
         return dataframe
     inf = inf[["date", "close"]].copy()
     sma = inf["close"].rolling(MARKET_SMA).mean()
+    if sma.notna().sum() == 0:
+        logger.warning("Dữ liệu BTC %s chưa đủ %d nến SMA — đứng ngoài", MARKET_TF, MARKET_SMA)
+        return dataframe
     inf["mkt"] = (inf["close"] > sma).astype(float).where(sma.notna())
     merged = merge_informative_pair(dataframe.drop(columns=["market_up"]), inf[["date", "mkt"]],
                                     timeframe, MARKET_TF, ffill=True)
-    merged["market_up"] = merged[f"mkt_{MARKET_TF}"].fillna(1.0)
+    merged["market_up"] = merged[f"mkt_{MARKET_TF}"]
     return merged.drop(columns=[f"mkt_{MARKET_TF}", f"date_{MARKET_TF}"], errors="ignore")
 
 
@@ -171,7 +213,8 @@ def market_long_ok(dataframe, config: dict):
 
     if not market_filter_on(config):
         return pd.Series(True, index=dataframe.index)
-    return dataframe["market_up"] >= 0.5
+    up = dataframe["market_up"]
+    return up.notna() & (up >= 0.5)
 
 
 def market_short_ok(dataframe, config: dict):
@@ -179,7 +222,8 @@ def market_short_ok(dataframe, config: dict):
 
     if not market_filter_on(config):
         return pd.Series(True, index=dataframe.index)
-    return dataframe["market_up"] < 0.5
+    up = dataframe["market_up"]
+    return up.notna() & (up < 0.5)
 
 
 class QuantRiskMixin:
@@ -202,6 +246,22 @@ class QuantRiskMixin:
 
         install_log_dedup()                        # gộp cảnh báo lặp lại khi mất mạng (log khỏi phình)
 
+    def _refresh_news(self) -> None:
+        now = datetime.now(timezone.utc)
+        if self._news_cache is None or now - self._news_cache[0] > timedelta(minutes=15):
+            try:
+                from quant_core.market_context import news_sentiment_score
+
+                self._news_cache = (now, news_sentiment_score())
+            except Exception as e:
+                logger.warning("Không lấy được tin tức: %s", e)
+                self._news_cache = (now, self._news_cache[1] if self._news_cache else 0)
+
+    def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
+        if self.dp and self.dp.runmode.value in ("live", "dry_run") \
+                and self.config.get("quant", {}).get("news_filter", True):
+            self._refresh_news()
+
     def _risk_pct(self) -> float:
         qcfg = self.config.get("quant", {})
         risk = float(qcfg.get("risk_pct", self.default_risk_pct))
@@ -211,33 +271,37 @@ class QuantRiskMixin:
             _, risk = get_user_settings(default_risk=risk)
         return max(0.1, min(risk, 10.0))
 
+    def _single_trade_cap(self, capital: float, max_stake: float) -> float:
+        cap = min(max_stake, 0.5 * capital)
+        max_trades = int(self.config.get("max_open_trades", 0) or 0) if hasattr(self, "config") else 0
+        if max_trades > 0:
+            cap = min(cap, capital / max_trades)
+        return cap
+
     def _risk_stake(self, stop_dist: float, proposed_stake: float, min_stake: float | None,
                     max_stake: float, leverage: float = 1.0) -> float:
         """Khối lượng (ký quỹ) để nếu chạm cắt lỗ cách `stop_dist` (0.03 = 3%) thì mất đúng risk_pct% vốn."""
         stop_dist = max(stop_dist, 0.005)
         capital = self.wallets.get_total_stake_amount() if self.wallets else proposed_stake
         stake = capital * self._risk_pct() / 100 / stop_dist / max(leverage, 1.0)
-        if min_stake:
-            stake = max(stake, min_stake)
-        return min(stake, max_stake)
+        stake = min(stake, self._single_trade_cap(capital, max_stake))
+        if min_stake and stake * 1.3 < min_stake:
+            return 0.0
+        return stake
 
     def _news_allows(self, pair: str, side: str) -> bool:
         if self.dp.runmode.value not in ("live", "dry_run"):
             return True
         if not self.config.get("quant", {}).get("news_filter", True):
             return True
-        now = datetime.now(timezone.utc)
-        if self._news_cache is None or now - self._news_cache[0] > timedelta(minutes=15):
-            try:
-                from quant_core.market_context import news_sentiment_score
-
-                self._news_cache = (now, news_sentiment_score())
-            except Exception as e:
-                logger.warning("Không lấy được tin tức: %s", e)
-                self._news_cache = (now, 0)
+        if self._news_cache is None:
+            self._refresh_news()
         score = self._news_cache[1]
         if side == "long" and score <= self.news_block_score:
             logger.info("Chặn lệnh LONG %s vì tin tức quá tiêu cực (score=%s)", pair, score)
+            return False
+        if side == "short" and score >= -self.news_block_score:
+            logger.info("Chặn lệnh SHORT %s vì tin tức quá tích cực (score=%s)", pair, score)
             return False
         return True
 

@@ -1,5 +1,6 @@
 {
-  "generated": "2026-11-22T23:06:41",
+  "generated": "2026-11-29T08:02:24",
+  "market_filter": false,
   "windows": [
     {
       "timerange": "20241201-20250601",
@@ -17,9 +18,9 @@
       "market_pct": -23.48
     },
     {
-      "timerange": "20260601-20261122",
+      "timerange": "20260601-20261129",
       "label": "06/2026–11/2026",
-      "market_pct": -18.15
+      "market_pct": -18.98
     }
   ],
   "strategies": {
@@ -46,11 +47,11 @@
         "market_pct": -23.48
       },
       {
-        "profit_pct": -22.85,
+        "profit_pct": -22.59,
         "max_dd_pct": 25.06,
-        "trades": 146,
-        "winrate": 65.1,
-        "market_pct": -18.15
+        "trades": 148,
+        "winrate": 65.5,
+        "market_pct": -18.98
       }
     ],
     "QuantHybridStrategy": [
@@ -80,7 +81,7 @@
         "max_dd_pct": 6.09,
         "trades": 15,
         "winrate": 40.0,
-        "market_pct": -18.15
+        "market_pct": -18.98
       }
     ],
     "QuantBreakoutStrategy": [
@@ -110,7 +111,7 @@
         "max_dd_pct": 10.22,
         "trades": 46,
         "winrate": 34.8,
-        "market_pct": -18.15
+        "market_pct": -18.98
       }
     ],
     "QuantSmartDCAStrategy": [
@@ -136,11 +137,11 @@
         "market_pct": -23.48
       },
       {
-        "profit_pct": -2.54,
+        "profit_pct": -2.46,
         "max_dd_pct": 3.94,
         "trades": 87,
         "winrate": 89.7,
-        "market_pct": -18.15
+        "market_pct": -18.98
       }
     ],
     "QuantHybridFuturesStrategy": [
@@ -166,11 +167,11 @@
         "market_pct": -23.47
       },
       {
-        "profit_pct": -8.64,
-        "max_dd_pct": 12.32,
-        "trades": 36,
-        "winrate": 47.2,
-        "market_pct": -18.17
+        "profit_pct": -12.6,
+        "max_dd_pct": 12.6,
+        "trades": 40,
+        "winrate": 45.0,
+        "market_pct": -18.98
       }
     ]
   },
@@ -179,7 +180,7 @@
       "profitable": 1,
       "beat_market": 2,
       "n": 4,
-      "sum_profit_pct": -48.87,
+      "sum_profit_pct": -48.61,
       "worst_dd_pct": 31.24
     },
     "QuantHybridStrategy": {
@@ -200,16 +201,15 @@
       "profitable": 0,
       "beat_market": 3,
       "n": 4,
-      "sum_profit_pct": -12.69,
+      "sum_profit_pct": -12.61,
       "worst_dd_pct": 9.36
     },
     "QuantHybridFuturesStrategy": {
       "profitable": 0,
       "beat_market": 2,
       "n": 4,
-      "sum_profit_pct": -39.54,
+      "sum_profit_pct": -43.5,
       "worst_dd_pct": 22.45
     }
-  },
-  "market_filter": false
+  }
 }

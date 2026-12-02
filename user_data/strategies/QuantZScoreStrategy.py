@@ -1,7 +1,10 @@
 # pragma pylint: disable=missing-docstring, invalid-name
 """
 QuantZScoreStrategy — Bản port 1:1 chiến lược trong QuantTradingSystem/3_backtest_engine.py
-sang Freqtrade, dùng làm "chiến lược gốc" (baseline) để so sánh.
+sang Freqtrade, dùng làm "chiến lược gốc" (baseline) CHỈ DÀNH CHO BACKTEST (backtest-only baseline).
+
+⚠️ KHÔNG CHẠY LIVE / DRY-RUN với tiền thật: chiến lược này cố tình không có protections,
+không có bộ lọc thị trường (market_filter), không có news_filter và không giới hạn quy mô lệnh theo rủi ro.
 
   * Mua khi Z-Score < z_entry (mặc định -2.0)
   * Bán khi Z-Score >= z_exit (mặc định 0.0)

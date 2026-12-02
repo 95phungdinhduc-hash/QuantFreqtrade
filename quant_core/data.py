@@ -14,6 +14,20 @@ import pandas as pd
 from quant_core.settings import FT_DATA_DIR
 
 OHLCV = ["date", "open", "high", "low", "close", "volume"]
+_EXCHANGE_CACHE: dict[str, object] = {}
+
+
+def _get_exchange(market_type: str = "spot"):
+    key = "futures" if market_type == "futures" else "spot"
+    if key not in _EXCHANGE_CACHE:
+        import ccxt
+
+        _EXCHANGE_CACHE[key] = ccxt.binance({
+            "enableRateLimit": True,
+            "timeout": 15000,
+            "options": {"defaultType": "future" if key == "futures" else "spot"},
+        })
+    return _EXCHANGE_CACHE[key]
 
 
 def list_datasets(datadir: Path = FT_DATA_DIR) -> list[tuple[str, str]]:
@@ -42,17 +56,14 @@ def load_ohlcv(pair: str, timeframe: str, datadir: Path = FT_DATA_DIR) -> pd.Dat
         return pd.DataFrame(columns=OHLCV)
     df = pd.read_feather(path)
     df["date"] = pd.to_datetime(df["date"], utc=True)
-    return df[OHLCV].sort_values("date").reset_index(drop=True)
+    return df[OHLCV].drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
 
 
 def fetch_live_ohlcv(pair: str, timeframe: str = "1h", limit: int = 300,
                      market_type: str = "spot") -> pd.DataFrame:
     """Lấy nến trực tiếp từ Binance qua CCXT (dùng cho alert bot)."""
-    import ccxt
-
-    ex = ccxt.binance({"enableRateLimit": True, "timeout": 15000,
-                       "options": {"defaultType": "future" if market_type == "futures" else "spot"}})
+    ex = _get_exchange(market_type)
     raw = ex.fetch_ohlcv(pair, timeframe, limit=limit)
     df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
     df["date"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    return df[OHLCV]
+    return df[OHLCV].drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)

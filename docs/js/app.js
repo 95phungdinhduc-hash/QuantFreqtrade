@@ -14,6 +14,8 @@ const { esc, fmtPx, fmtPct, sg, num, trendCls, coinIcon, base, kv, badge, sectio
 const T = U.tip;
 const fin = Number.isFinite;
 const $ = (s, el = document) => el.querySelector(s);
+const fxFixed = (v, d = 1) => fin(v) ? v.toFixed(d) : '—';
+const dashHref = () => API.safeHttpUrl(S.dashUrl);
 
 /* ------------------------------------------------------------------ hằng số (giống dashboard) */
 const ALL_PAIRS = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT', 'ADA/USDT'];
@@ -96,14 +98,15 @@ const DEF = { capital: 1000, riskPct: 1.5, pairs: ALL_PAIRS.slice(0, 4), tfs: ['
               window: 50, profile: 'can_bang', span: '30', dir: 'long', slMult: 2, wf: 'filter', dashUrl: '' };
 let S = (() => {
   try {
-    const s = { ...DEF, ...JSON.parse(localStorage.getItem('qf.settings') || '{}') };
+    const ls = typeof window !== 'undefined' ? window.localStorage : null;
+    const s = { ...DEF, ...JSON.parse(ls?.getItem('qf.settings') || '{}') };
     s.pairs = (s.pairs || []).filter(p => ALL_PAIRS.includes(p));
     if (!s.pairs.length) s.pairs = DEF.pairs.slice();
     if (!Array.isArray(s.tfs) || !s.tfs.length) s.tfs = DEF.tfs.slice();
     return s;
   } catch { return { ...DEF }; }
 })();
-const save = () => { try { localStorage.setItem('qf.settings', JSON.stringify(S)); } catch { /* chế độ riêng tư */ } };
+const save = () => { try { if (typeof window !== 'undefined') window.localStorage?.setItem('qf.settings', JSON.stringify(S)); } catch { /* chế độ riêng tư */ } };
 const F = { pairs: S.pairs.slice(), tfs: S.tfs.slice(), days: S.days };   // form "Dữ liệu" ở thanh bên: chỉ áp dụng khi bấm nút
 
 /* ------------------------------------------------------------------ dữ liệu: cache + tải lười */
@@ -262,7 +265,7 @@ function renderSide() {
       ${button('load', '⬇️ &nbsp;Tải / cập nhật từ Binance', { primary: true })}
     </div>
     <div class="side-label">Lối tắt</div>
-    ${S.dashUrl ? linkButton(S.dashUrl, '🖥️ &nbsp;Mở dashboard trên Mac') : ''}
+    ${dashHref() ? linkButton(dashHref(), '🖥️ &nbsp;Mở dashboard trên Mac') : ''}
     ${textInput('dashUrl', S.dashUrl, 'Link dashboard trên Mac', 'Địa chỉ dashboard đầy đủ (có bot, backtest, AI) qua Tailscale, ví dụ http://100.x.x.x:8502. Chỉ lưu trên thiết bị này, không gửi đi đâu.', 'http://100.x.x.x:8502')}
     ${linkButton(GITHUB, '⭐ &nbsp;Mã nguồn trên GitHub')}
     ${caption('Bản web chạy hoàn toàn trên trình duyệt: không có bot, không có khoá API. Bot dry-run chạy trên Mac: <code>./run.sh start</code>.')}`;
@@ -275,8 +278,8 @@ function renderHome(post) {
   const frames = Object.fromEntries(pairs.map(p => [p, homeRows(p)]));
   const nw = news(), ns = nw?.score;
   const hybrid = s?.backtest_summary?.rows?.find(r => r.name === 'QuantHybridStrategy');
-  const dash = S.dashUrl ? `<a class="btn ghost" href="${esc(S.dashUrl)}" target="_blank" rel="noopener">Mở dashboard trên Mac ↗</a>`
-                         : `<a class="btn ghost" href="#" data-act="focus-dash">Mở dashboard trên Mac ↗</a>`;
+  const dash = dashHref() ? `<a class="btn ghost" href="${esc(dashHref())}" target="_blank" rel="noopener">Mở dashboard trên Mac ↗</a>`
+                          : `<a class="btn ghost" href="#" data-act="focus-dash">Mở dashboard trên Mac ↗</a>`;
   const out = [`
   <div class="hero">
     <div class="hero-bg"><i class="orb o1"></i><i class="orb o2"></i><i class="orb o3"></i></div>
@@ -300,7 +303,7 @@ function renderHome(post) {
       <div class="hstat"><div class="k">Chiến lược${T(TIPS.h_strat, { down: true })}</div><div class="v">5 bot</div>
         <div class="s">Hồi quy · Xu hướng · Breakout · DCA · Futures</div></div>
       <div class="hstat"><div class="k">Kiểm soát rủi ro${T(TIPS.h_dd, { down: true, right: true })}</div>${hybrid
-        ? `<div class="v">${hybrid.dd.toFixed(1)}%</div><div class="s">sụt vốn tối đa khi backtest</div>`
+        ? `<div class="v">${fmtPct(hybrid.dd, 1, false)}</div><div class="s">sụt vốn tối đa khi backtest</div>`
         : '<div class="v">—</div><div class="s">chạy ./run.sh backtest</div>'}</div>
     </div>
   </div>`];
@@ -368,15 +371,18 @@ function signals(pairs, frames, tick, mr) {
     const r = frames[p].at(-1), s = Q.signalOf(r), price = lastPx(p, frames[p], tick);
     const body = [`<p class="why">${s.why}</p>`];
     if (s.act) {
-      const plan = Q.planPosition({ capital: S.capital, riskPct: S.riskPct, entry: price, std: r.std, mean: s.mr ? r.mean : null,
-                                    isLong: s.isLong, slMult: 2.0, tpMult: s.mr ? 1.5 : 3.0 });
+      const minNot = API.minNotionalOf(minTab, p) ?? Q.DEFAULT_MIN_NOTIONAL;
+      const sig = { isLong: s.isLong, slMult: 2.0, tpMult: s.mr ? 1.5 : 3.0, useMean: s.mr,
+                    leverage: s.mr ? (Math.abs(r.z) >= 3 ? 5 : 2) : 3 };
+      const bp = Q.buildPlan({ ...r, c: price }, sig, { capital: S.capital, riskPct: S.riskPct, minNotional: minNot, maxLeverage: fut });
+      const plan = bp.plan;
       body.push(kv('Giá vào tham khảo', fmtPx(price), '', TIPS.entry), kv('Cắt lỗ (2σ)', fmtPx(plan.stopLoss), 'down', TIPS.sl),
                 kv('Chốt lời', fmtPx(plan.takeProfit), 'up', TIPS.tp), kv('Quy mô lệnh', '$' + num(plan.positionUsd), '', TIPS.size),
-                kv('Rủi ro nếu chạm SL', '-$' + num(plan.riskUsd), 'down', TIPS.risk_usd), kv('Tỷ lệ lời/lỗ', `1 : ${plan.rr.toFixed(1)}`, '', TIPS.rr));
-      body.push(howTo(p, r, s, plan, price, mr, fut, API.minNotionalOf(minTab, p) ?? Q.DEFAULT_MIN_NOTIONAL));
+                kv('Rủi ro nếu chạm SL', '-$' + num(plan.riskUsd), 'down', TIPS.risk_usd), kv('Tỷ lệ lời/lỗ', `1 : ${fxFixed(plan.rr, 1)}`, '', TIPS.rr));
+      body.push(howTo(p, r, s, price, mr, fut, minNot, { bp }));
     } else {
       body.push(meter(s.progress, s.need, s.now),
-        `<div class="meta" style="margin-top:10px"><span>Mức gần tín hiệu${T(TIPS.near)}</span><b>${(Math.min(s.progress, 1) * 100).toFixed(0)}%</b></div>`);
+        `<div class="meta" style="margin-top:10px"><span>Mức gần tín hiệu${T(TIPS.near)}</span><b>${(Math.min(fin(s.progress) ? s.progress : 0, 1) * 100).toFixed(0)}%</b></div>`);
     }
     const glow = { long: 'glow-long', short: 'glow-short' }[s.kind] || '';
     return `<div class="card ${glow}"><div class="card-head"><div class="sym">${coinIcon(p)}<div>${esc(p)}<small>Nến 1h đã đóng · ${U.utc(r.t)} UTC</small></div></div>${badge(s.label, s.kind)}</div>
@@ -384,39 +390,42 @@ function signals(pairs, frames, tick, mr) {
   }).join('')}</div>`;
 }
 const cp = (v, text = v) => `<code class="copy" data-copy="${esc(v)}">${esc(text)}</code>`;
-const raw = (v, ref) => v.toFixed(Math.abs(ref) >= 10 ? 2 : Math.abs(ref) >= 1 ? 3 : 5);
-const qtyRaw = q => q >= 100 ? q.toFixed(1) : q >= 1 ? q.toFixed(3) : q.toFixed(5);
-/** Cách đặt lệnh tay trên Binance (Spot + Futures) — giống tin nhắn alert bot */
-function howTo(p, r, s, plan, price, mr, maxLev, minNot) {
+const raw = (v, ref) => fin(v) ? v.toFixed(Math.abs(ref) >= 10 ? 2 : Math.abs(ref) >= 1 ? 3 : 5) : '—';
+const qtyRaw = q => fin(q) ? (q >= 100 ? q.toFixed(1) : q >= 1 ? q.toFixed(3) : q.toFixed(5)) : '—';
+/** Cách đặt lệnh tay trên Binance (Spot + Futures) — giống tin nhắn alert bot (dùng chung Q.buildPlan) */
+export function howTo(p, r, s, price, mr, maxLev, minNot, { capital = S.capital, riskPct = S.riskPct, bp = null } = {}) {
   const b = base(p), sym = p.replace('/', '');
-  const lev = Math.min(s.mr ? (Math.abs(r.z) >= 3 ? 5 : 2) : 3, maxLev);
-  const futUsd = Math.max(plan.positionUsd, minNot), futQty = futUsd / price;
-  const spotUsd = Math.min(plan.positionUsd, S.capital), spotQty = spotUsd / price;
+  const planData = bp || Q.buildPlan({ ...r, c: price }, {
+    isLong: s.isLong, slMult: 2.0, tpMult: s.mr ? 1.5 : 3.0, useMean: s.mr,
+    leverage: s.mr ? (Math.abs(r.z) >= 3 ? 5 : 2) : 3,
+  }, { capital, riskPct, minNotional: minNot, maxLeverage: maxLev });
+  const { plan, fplan, leverage: lev, spot, margin, forcedMin } = planData;
+  const futUsd = fplan.positionUsd, futQty = fplan.coinAmount;
   const sl = raw(plan.stopLoss, price), tp = raw(plan.takeProfit, price);
   const blocked = mr && mr.up !== s.isLong;
   return `<details class="how"><summary>📋 Cách đặt lệnh trên Binance (chạm số để copy)</summary>
     ${blocked ? `<p class="note">⚠️ Bộ lọc thị trường: BTC đang ${mr.up ? 'trên' : 'dưới'} SMA200 ngày → các bot đứng ngoài hướng ${s.isLong ? 'Long' : 'Short'} này.</p>` : ''}
-    ${s.isLong ? `<h5>Spot (không đòn bẩy)</h5><ol class="steps-order">
+    ${spot ? `<h5>Spot (không đòn bẩy)</h5><ol class="steps-order">
       <li>Binance → <b>Giao dịch → Spot</b> → cặp <b>${esc(b)}/USDT</b>.</li>
-      <li>Mua <b>Market</b> ${cp(qtyRaw(spotQty))} ${esc(b)} (≈ $${num(spotUsd)}).${spotUsd < plan.positionUsd ? ' Vốn không đủ quy mô đề xuất → mua tối đa bằng vốn.' : ''}</li>
+      <li>Mua <b>Market</b> ${cp(qtyRaw(spot.qty))} ${esc(b)} (≈ $${num(spot.usd)}).${spot.capped ? ' Vốn không đủ quy mô đề xuất → mua tối đa bằng vốn.' : ''}</li>
       <li>Đặt lệnh bán <b>OCO</b>: chốt lời (Limit) ${cp(tp)} · giá kích hoạt cắt lỗ (Stop) ${cp(sl)}.</li></ol>`
       : '<p class="note">Spot không bán khống được → chỉ đặt lệnh Short trên Futures.</p>'}
     <h5>Futures USDⓈ-M</h5><ol class="steps-order">
       <li>Futures → <b>${esc(sym)}</b> Perpetual → chế độ <b>Isolated</b>, đòn bẩy <b>${lev}x</b>.</li>
-      <li>Mở <b>${s.isLong ? 'Long' : 'Short'}</b> Market ${cp(qtyRaw(futQty))} ${esc(b)} (giá trị ≈ $${num(futUsd)}, ký quỹ ≈ $${num(futUsd / lev)}).</li>
+      <li>Mở <b>${s.isLong ? 'Long' : 'Short'}</b> Market ${cp(qtyRaw(futQty))} ${esc(b)} (giá trị ≈ $${num(futUsd)}, ký quỹ ≈ $${num(margin)}).</li>
       <li>Bật <b>TP/SL</b>: TP ${cp(tp)} · SL ${cp(sl)} (theo Mark Price).</li></ol>
-    ${futUsd > plan.positionUsd ? `<p class="note">Sàn yêu cầu lệnh Futures tối thiểu $${num(minNot, 0)} → lỗ tối đa thực tế ≈ $${num(futUsd * plan.stopDistPct)}.</p>` : ''}
+    ${forcedMin ? `<p class="note">Sàn yêu cầu lệnh Futures tối thiểu $${num(minNot, 0)} → lỗ tối đa thực tế ≈ $${num(fplan.riskUsd)}.</p>` : ''}
   </details>`;
 }
-function backtestCard(s) {
+export function backtestCard(s) {
   const bt = s?.backtest_summary;
   if (!bt?.rows?.length) return emptyState('📊', 'Chưa có kết quả backtest', 'Chạy backtest trên Mac rồi xuất dữ liệu cho web.', './run.sh web-data');
   const names = { QuantHybridStrategy: 'Hybrid <small>nâng cấp</small>', QuantZScoreStrategy: 'Z-Score <small>bản gốc</small>',
                   QuantBreakoutStrategy: 'Breakout <small>mới</small>', QuantSmartDCAStrategy: 'Smart DCA <small>mới</small>' };
   const pc = v => v > 0 ? 'up' : 'down';
   const cells = [`<div class="h">Chiến lược</div><div class="h n">Lợi nhuận${T(TIPS.bt_profit)}</div><div class="h n">Sụt vốn${T(TIPS.dd)}</div><div class="h n hide-sm">Lệnh${T(TIPS.trades, { right: true })}</div>`];
-  for (const r of [...bt.rows].sort((a, b) => b.profit - a.profit))
-    cells.push(`<div class="name">${names[r.name] || esc(r.name)}</div><div class="n" style="color:var(--${pc(r.profit)})">${fmtPct(r.profit)}</div><div class="n">${r.dd.toFixed(1)}%</div><div class="n hide-sm">${r.trades}</div>`);
+  for (const r of [...bt.rows].sort((a, b) => (b.profit ?? -Infinity) - (a.profit ?? -Infinity)))
+    cells.push(`<div class="name">${names[r.name] || esc(r.name)}</div><div class="n" style="color:var(--${pc(r.profit)})">${fmtPct(r.profit)}</div><div class="n">${fmtPct(r.dd, 1, false)}</div><div class="n hide-sm">${r.trades ?? '—'}</div>`);
   if (bt.market != null)
     cells.push(`<div class="name">Mua &amp; giữ <small>thị trường</small>${T(TIPS.hold)}</div><div class="n" style="color:var(--${pc(bt.market)})">${fmtPct(bt.market)}</div><div class="n">—</div><div class="n hide-sm">—</div>`);
   return `<div class="card" style="height:100%"><div class="card-head"><b style="color:var(--text)">📊 Backtest gần nhất</b><span class="strat" style="margin:0">${esc(bt.start)} → ${esc(bt.end)}</span></div>
@@ -476,7 +485,7 @@ function renderAdvisor(post) {
     const frows = Object.entries(a.factors).map(([k, v]) => `<span>${A.FACTOR_LABELS[k]}${T(TIPS['f_' + k])}</span>${dbar(v, 2)}<b>${sg(v, 1)}</b>`).join('');
     const p = a.plan, strat = A.STRATEGY_OF[a.playbook], ev = strat ? evidence[strat] : null, m = a.metrics;
     return `<div class="card ${a.kind === 'long' ? 'glow-long' : a.kind === 'short' ? 'glow-short' : ''}">
-      <div class="card-head"><div class="sym">${coinIcon(a.pair)}<div>${esc(a.pair)}<small>${esc(a.regimeLabel)} · RSI ${m.rsi.toFixed(0)} · 7 ngày ${fmtPct(m.roc7d, 1)}${T(RSI_TIP)}</small></div></div>
+      <div class="card-head"><div class="sym">${coinIcon(a.pair)}<div>${esc(a.pair)}<small>${esc(a.regimeLabel)} · RSI ${fxFixed(m.rsi, 0)} · 7 ngày ${fmtPct(m.roc7d, 1)}${T(RSI_TIP)}</small></div></div>
         <div style="text-align:right"><div class="score ${trendCls(a.score)}">${sg(a.score, 0)}${T(TIPS.score, { right: true })}</div></div></div>
       ${dbar(a.score, 100)}
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px">${badge(a.stance, a.kind)} ${badge(a.regimeLabel, 'info')}</div>
@@ -486,8 +495,8 @@ function renderAdvisor(post) {
       ${a.zone ? `<div class="zone">🎯 ${esc(a.zone)}${T(TIPS.zone)}</div>` : ''}
       ${p ? kv('Giá vào tham khảo', fmtPx(p.entry), '', TIPS.entry) + kv('Cắt lỗ', fmtPx(p.stopLoss), 'down', TIPS.sl) + kv('Chốt lời', fmtPx(p.takeProfit), 'up', TIPS.tp)
           + kv('Khối lượng', '$' + num(p.positionUsd, 0), '', TIPS.size) + kv('Mất tối đa nếu sai', '-$' + num(p.riskUsd), 'down', TIPS.risk_usd)
-          + kv('Lời / lỗ', `1 : ${p.rr.toFixed(1)}`, '', TIPS.rr) : ''}
-      ${ev ? `<div class="evidence">Kiểm chứng: bot <b>${strat}</b> backtest <b style="color:var(--${ev.profit > 0 ? 'up' : 'down'})">${fmtPct(ev.profit)}</b>, sụt vốn ${ev.dd.toFixed(1)}%, ${ev.trades} lệnh (thị trường ${fmtPct(ev.market, 1)})${T(TIPS.evidence)}</div>` : ''}
+          + kv('Lời / lỗ', `1 : ${fxFixed(p.rr, 1)}`, '', TIPS.rr) : ''}
+      ${ev ? `<div class="evidence">Kiểm chứng: bot <b>${strat}</b> backtest <b style="color:var(--${ev.profit > 0 ? 'up' : 'down'})">${fmtPct(ev.profit)}</b>, sụt vốn ${fmtPct(ev.dd, 1, false)}, ${ev.trades ?? '—'} lệnh (thị trường ${fmtPct(ev.market, 1)})${T(TIPS.evidence)}</div>` : ''}
     </div>`;
   }).join('')}</div>`);
 
@@ -497,13 +506,13 @@ function renderAdvisor(post) {
   out.push(cols([1.3, 1], [chart('c-alloc', 80 + 52 * alloc.length),
     dataframe([
       { key: 'asset', label: 'Tài sản', help: 'Coin được chọn (điểm > 0, không ở xu hướng giảm) + tiền mặt.' },
-      { key: 'weight', label: 'Tỷ trọng', progress: true, fmt: v => (v * 100).toFixed(0) + '%', help: '% vốn đề xuất. Tỷ lệ với điểm ÷ biến động năm, có trần mỗi coin theo hồ sơ.' },
+      { key: 'weight', label: 'Tỷ trọng', progress: true, fmt: v => fin(v) ? (v * 100).toFixed(0) + '%' : '—', help: '% vốn đề xuất. Tỷ lệ với điểm ÷ biến động năm, có trần mỗi coin theo hồ sơ.' },
       { key: 'usdt', label: 'USDT', num: true, fmt: v => '$' + num(v, 0), help: 'Số tiền tương ứng trên vốn khai ở tab 🛡️.' },
       { key: 'score', label: 'Điểm', num: true, fmt: v => sg(v, 0), help: TIPS.score },
       { key: 'why', label: 'Lý do', help: 'Gợi ý hành động cho coin này (xem thẻ coin ở trên).' }], alloc)
-    + (corrs.length ? alert('warning', `<b>Các coin đang đi cùng nhau</b> (tương quan ≥ 0.85): ${corrs.map(([a, b, c]) => `${base(a)}–${base(b)} ${c.toFixed(2)}`).join(' · ')}. Giữ nhiều coin tương quan cao gần như nhân rủi ro lên — đa dạng hoá thật sự cần tài sản ít tương quan.`, '🔗') : '')
+    + (corrs.length ? alert('warning', `<b>Các coin đang đi cùng nhau</b> (tương quan ≥ 0.85): ${corrs.map(([a, b, c]) => `${base(a)}–${base(b)} ${fxFixed(c, 2)}`).join(' · ')}. Giữ nhiều coin tương quan cao gần như nhân rủi ro lên — đa dạng hoá thật sự cần tài sản ít tương quan.`, '🔗') : '')
     + (alloc.length === 1 ? alert('info', 'Hiện không có coin nào đủ điểm — hệ thống đề xuất giữ 100% tiền mặt.', '🛡️') : '')], { gap: 'large' }));
-  post.push(['c-alloc', JSON.stringify(alloc.map(a => [a.asset, a.weight.toFixed(4)])), () => C.allocFigure(alloc)]);
+  post.push(['c-alloc', JSON.stringify(alloc.map(a => [a.asset, fxFixed(a.weight, 4)])), () => C.allocFigure(alloc)]);
 
   out.push(section('🤖 Nhờ AI diễn giải', 'Gemini đọc bảng số liệu ở trên và tóm tắt bằng lời dễ hiểu (không tự bịa số).'));
   out.push(alert('info', 'Phần này chỉ có ở dashboard trên Mac (cần khoá Gemini riêng — không đưa khoá lên trang web công khai).', 'ℹ️'));
@@ -512,8 +521,8 @@ function renderAdvisor(post) {
   const lev = s?.config?.futures_max_leverage ?? 2;
   out.push(`<div class="lib">${STRATEGY_LIBRARY.map(([key, title, tag, when, risk, cmd]) => {
     const ev = evidence[key];
-    const res = ev ? kv('Lợi nhuận backtest', fmtPct(ev.profit), ev.profit > 0 ? 'up' : 'down', TIPS.bt_profit) + kv('Sụt vốn tối đa', `${ev.dd.toFixed(1)}%`, '', TIPS.dd)
-                     + kv('Số lệnh · tỷ lệ thắng', `${ev.trades} · ${ev.win.toFixed(0)}%`, '', TIPS.winrate)
+    const res = ev ? kv('Lợi nhuận backtest', fmtPct(ev.profit), ev.profit > 0 ? 'up' : 'down', TIPS.bt_profit) + kv('Sụt vốn tối đa', fmtPct(ev.dd, 1, false), '', TIPS.dd)
+                     + kv('Số lệnh · tỷ lệ thắng', `${ev.trades ?? '—'} · ${fmtPct(ev.win, 0, false)}`, '', TIPS.winrate)
                    : kv('Backtest', 'chưa có — chạy ./run.sh backtest-all');
     return `<div class="card"><h4>${title}</h4>${badge(tag || `Futures · tối đa x${lev}`, 'info')}
       <div class="when"><b>Khi nào dùng:</b> ${when}<br><b>Quản trị rủi ro:</b> ${risk}</div>${res}<div style="margin-top:12px"><span class="cmd">${esc(cmd)}</span></div></div>`;
@@ -576,13 +585,13 @@ function renderScreener(post) {
   if (rows.length) {
     out.push(dataframe([
       { key: 'asset', label: 'Tài sản', help: 'Cặp coin.' }, { key: 'tf', label: 'Khung', help: 'Độ dài mỗi nến: 15m, 1h, 4h, 1d.' },
-      { key: 'price', label: 'Giá', num: true, fmt: v => '$' + v.toFixed(4), help: 'Giá đóng cửa của nến cuối đã đóng.' },
+      { key: 'price', label: 'Giá', num: true, fmt: v => fin(v) ? '$' + v.toFixed(4) : '—', help: 'Giá đóng cửa của nến cuối đã đóng.' },
       { key: 'spark', label: 'Diễn biến (60 nến)', spark: true, help: 'Biểu đồ giá 60 nến gần nhất.' },
       { key: 'z', label: 'Z-Score', num: true, fmt: v => `${sg(v)} σ`, help: TIPS.z },
-      { key: 'adf', label: 'ADF 200', num: true, fmt: v => v.toFixed(3), help: TIPS.adf },
-      { key: 'adfAll', label: 'ADF toàn bộ', num: true, fmt: v => v.toFixed(3), help: TIPS.adf_all },
+      { key: 'adf', label: 'ADF 200', num: true, fmt: v => fxFixed(v, 3), help: TIPS.adf },
+      { key: 'adfAll', label: 'ADF toàn bộ', num: true, fmt: v => fxFixed(v, 3), help: TIPS.adf_all },
       { key: 'gap', label: 'EMA gap %', num: true, fmt: v => `${sg(v)}%`, help: TIPS.ema_gap },
-      { key: 'target', label: 'Mục tiêu (TB)', num: true, fmt: v => '$' + v.toFixed(4), help: 'Giá trung bình — nơi Mean Reversion kỳ vọng giá quay về (mục tiêu chốt lời).' },
+      { key: 'target', label: 'Mục tiêu (TB)', num: true, fmt: v => fin(v) ? '$' + v.toFixed(4) : '—', help: 'Giá trung bình — nơi Mean Reversion kỳ vọng giá quay về (mục tiêu chốt lời).' },
       { key: 'rec', label: 'Khuyến nghị', help: '🟢 MUA / 🔴 BÁN-SHORT: Mean Reversion (đi ngang + Z vượt ±2). 🚀 / 🔻: xu hướng EMA. ⚪: chờ hoặc đứng ngoài. Cùng logic bot Hybrid.' },
     ], rows.sort((a, b) => a.z - b.z)));
   }
@@ -598,7 +607,7 @@ function renderScreener(post) {
       return Q.corr(xa, xb);
     }));
     out.push(chart('c-corr', 420));
-    post.push(['c-corr', JSON.stringify(m.map(r => r.map(v => v.toFixed(3)))) + names, () => C.corrFigure(names, m)]);
+    post.push(['c-corr', JSON.stringify(m.map(r => r.map(v => fxFixed(v, 3)))) + names, () => C.corrFigure(names, m)]);
   } else out.push(caption('Cần ít nhất 2 coin có cùng khung với "Tài sản" ở thanh bên.'));
   return out.join('');
 }
@@ -607,7 +616,7 @@ function renderScreener(post) {
 function renderRisk(post) {
   const [pair, tf] = assetPair();
   const out = [section(`🛡️ Máy tính đi vốn · ${esc(pair)}`, 'Đặt số tiền chấp nhận mất mỗi lệnh — hệ thống tự tính khối lượng, cắt lỗ và chốt lời. (Bản web chỉ để tính — không đổi cài đặt bot.)')];
-  const left = numberInput('capital', 10, 1e9, 100, S.capital, 'Tổng vốn (USDT)', 'Vốn dùng để TÍNH TOÁN (quy mô lệnh, số tiền mất nếu sai). Chỉ lưu trên thiết bị này.', 2)
+  const left = numberInput('capital', 5, 1e9, 100, S.capital, 'Tổng vốn (USDT)', 'Vốn dùng để TÍNH TOÁN (quy mô lệnh, số tiền mất nếu sai). Chỉ lưu trên thiết bị này.', 2)
     + slider('riskPct', 0.5, 5, 0.5, S.riskPct, 'Rủi ro tối đa mỗi lệnh (%)', '% vốn chấp nhận mất nếu một lệnh chạm cắt lỗ. Người mới nên 0,5–1,5%.', 2)
     + segmented('dir', [{ v: 'long', l: '🟢 Long' }, { v: 'short', l: '🔴 Short' }], S.dir, 'Hướng', 'Long = mua, lời khi giá lên. Short = bán khống, lời khi giá xuống (chỉ làm được trên Futures).')
     + slider('slMult', 0.5, 3.5, 0.5, S.slMult, 'Cắt lỗ cách bao nhiêu σ', 'Khoảng cách từ giá vào tới cắt lỗ, tính bằng độ lệch chuẩn σ. Xa hơn = ít bị quét nhưng lệnh nhỏ hơn. Bot Hybrid mặc định 2σ.', 2);
@@ -618,11 +627,11 @@ function renderRisk(post) {
   const [v95, cv95] = Q.valueAtRisk(df.map(r => r.ret));
   const right = `<div class="mgrid" style="--n:3">
       ${metric('Rủi ro tối đa', '-$' + num(plan.riskUsd), `${S.riskPct}% vốn`, { help: TIPS.risk_usd })}
-      ${metric('Quy mô lệnh', '$' + num(plan.positionUsd, 0), `${plan.coinAmount.toFixed(4)} coin`, { help: TIPS.size })}
+      ${metric('Quy mô lệnh', '$' + num(plan.positionUsd, 0), `${fxFixed(plan.coinAmount, 4)} coin`, { help: TIPS.size })}
       ${metric('Đòn bẩy cần', `${plan.leverageNeeded}x`, 'Cẩn thận nếu > 5x', { help: 'Quy mô lệnh ÷ vốn. 1x: Spot làm được. > 1x: cần Futures hoặc vào lệnh nhỏ hơn. > 5x: rất nguy hiểm, dễ bị thanh lý.' })}
-      ${metric('Cắt lỗ', fmtPx(plan.stopLoss), `Cách ${(plan.stopDistPct * 100).toFixed(2)}%`, { help: TIPS.sl })}
-      ${metric('Chốt lời', fmtPx(plan.takeProfit), `R:R = 1:${plan.rr.toFixed(1)}`, { help: TIPS.tp + ' ' + TIPS.rr })}
-      ${metric('VaR 95% / nến', `${(v95 * 100).toFixed(2)}%`, `CVaR ${(cv95 * 100).toFixed(2)}%`, { help: "VaR 95%: trong 95% số nến, mức lỗ KHÔNG vượt quá con số này. CVaR: trung bình lỗ trong 5% số nến tệ nhất — 'ngày xấu' thật sự trông như thế nào." })}
+      ${metric('Cắt lỗ', fmtPx(plan.stopLoss), `Cách ${fmtPct(plan.stopDistPct * 100, 2, false)}`, { help: TIPS.sl })}
+      ${metric('Chốt lời', fmtPx(plan.takeProfit), `R:R = 1:${fxFixed(plan.rr, 1)}`, { help: TIPS.tp + ' ' + TIPS.rr })}
+      ${metric('VaR 95% / nến', `${fmtPct(v95 * 100, 2, false)}`, `CVaR ${fmtPct(cv95 * 100, 2, false)}`, { help: "VaR 95%: trong 95% số nến, mức lỗ KHÔNG vượt quá con số này. CVaR: trung bình lỗ trong 5% số nến tệ nhất — 'ngày xấu' thật sự trông như thế nào." })}
     </div>`;
   out.push(cols([1, 2], [left, right], { gap: 'large' }));
   out.push(chart('c-plan', 380));
@@ -632,10 +641,7 @@ function renderRisk(post) {
 }
 
 /* ------------------------------------------------------------------ TAB TIN TỨC */
-function renderNews() {
-  const n = news();
-  if (!n) return loading() ? '<div class="loading">Đang lấy tin mới nhất...</div>'
-    : emptyState('📡', 'Không kết nối được nguồn tin', 'Kiểm tra mạng rồi tải lại trang.');
+export function renderNewsHtml(n) {
   const items = n.items, score = n.score;
   const when = t => { const d = Date.parse(t); return Number.isFinite(d) ? U.vnDate(d) : t; };
   return section('📰 Tin tức &amp; tâm lý thị trường', 'Tin mới nhất từ CoinDesk và CoinTelegraph, chấm điểm tăng/giảm theo từ khoá.', 'Bot chặn lệnh Long khi điểm tổng ≤ −4')
@@ -644,15 +650,25 @@ function renderNews() {
       ${metric('Điểm tổng', sg(score, 0), labelFor(score), { help: 'Số tin tích cực − số tin tiêu cực. Điểm ≤ −4 thì bot ngừng mở lệnh Long mới. Chấm theo từ khoá nên chỉ là nhiệt kế thô.' })}</div>`
     + `<div class="grid wide" style="margin-top:14px">${items.map(x => {
       const kind = x.score > 0 ? 'long' : x.score < 0 ? 'short' : 'wait';
-      return `<a class="card news" href="${esc(x.link)}" target="_blank" rel="noopener"><div class="card-head"><span class="src">${esc(x.source)}</span>${badge(labelFor(x.score), kind)}</div>
-        <span class="t">${esc(x.title)}</span><span class="time">🕒 ${esc(when(x.published))}</span></a>`;
+      const href = API.safeHttpUrl(x.link);
+      const inner = `<div class="card-head"><span class="src">${esc(x.source)}</span>${badge(labelFor(x.score), kind)}</div>
+        <span class="t">${esc(x.title)}</span><span class="time">🕒 ${esc(when(x.published))}</span>`;
+      return href ? `<a class="card news" href="${esc(href)}" target="_blank" rel="noopener">${inner}</a>`
+                  : `<div class="card news">${inner}</div>`;
     }).join('')}</div>`
     + caption(n.live ? `🟢 Tự cập nhật mỗi 5 phút · ${newsWhen(n)} (giờ Việt Nam).`
                      : `🟠 Chưa đọc được tin trực tiếp — đang dùng ${newsWhen(n)}. Trang tự thử lại sau 5 phút.`);
 }
+function renderNews() {
+  const n = news();
+  if (!n) return loading() ? '<div class="loading">Đang lấy tin mới nhất...</div>'
+    : emptyState('📡', 'Không kết nối được nguồn tin', 'Kiểm tra mạng rồi tải lại trang.');
+  return renderNewsHtml(n);
+}
 
 /* ------------------------------------------------------------------ TAB BOT */
 function renderBot() {
+  const dh = dashHref();
   return section('🎛️ Bật / tắt bot', 'Bot chạy <b>nền trên máy Mac</b> — mọi bot đều là <b>dry-run (tiền ảo)</b>. Bản web công khai không điều khiển được bot, để không ai khác bật/tắt được bot của bạn.')
     + `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">${CONTROL.map(([lbl, port, desc]) =>
       `<div class="card"><b style="color:var(--text)">${lbl}</b><div class="strat" style="margin:2px 0 8px">${desc}${port ? ` · cổng ${port}` : ''}</div>
@@ -660,14 +676,12 @@ function renderBot() {
     + caption('4 bot luôn chạy TIỀN ẢO và im lặng (không nhắn Telegram) — chỉ để đo chiến lược. Telegram chỉ nhận tín hiệu của alert bot để bạn tự đặt lệnh. Bot tắt bất thường tự bật lại sau tối đa 5 phút.')
     + section('🤖 Bot Freqtrade đang chạy', 'Lãi/lỗ, lệnh đang mở và lệnh đã đóng của từng bot.')
     + emptyState('🔒', 'Bot không công khai trên web', 'Mở dashboard riêng trên Mac (hoặc trên điện thoại qua Tailscale) để xem lãi/lỗ và bật/tắt bot. Trên Mac chạy:', './run.sh dashboard')
-    + (S.dashUrl ? `<div style="max-width:340px;margin:16px auto 0">${linkButton(S.dashUrl, '🖥️ &nbsp;Mở dashboard trên Mac')}</div>`
-                 : caption('Mẹo: dán link dashboard (Tailscale) vào ô <b>Link dashboard trên Mac</b> ở thanh bên để mở nhanh từ đây.'));
+    + (dh ? `<div style="max-width:340px;margin:16px auto 0">${linkButton(dh, '🖥️ &nbsp;Mở dashboard trên Mac')}</div>`
+            : caption('Mẹo: dán link dashboard (Tailscale) vào ô <b>Link dashboard trên Mac</b> ở thanh bên để mở nhanh từ đây.'));
 }
 
 /* ------------------------------------------------------------------ TAB BACKTEST */
-function renderBacktest(post) {
-  const s = snap();
-  if (!s) return loading() ? '<div class="loading">Đang tải kết quả...</div>' : emptyState('🧪', 'Chưa có kết quả', 'Trên Mac chạy backtest rồi xuất dữ liệu cho bản web:', './run.sh web-data');
+export function renderBacktestHtml(s, post = []) {
   const out = [section('🧪 Kiểm chứng theo giai đoạn (walk-forward)', 'Cùng một bộ tham số chạy riêng trên <b>từng 6 tháng</b>. Chiến lược đáng tin phải ổn định qua nhiều kiểu thị trường, không chỉ đẹp ở một giai đoạn may mắn.', 'Chạy lại: <code>./run.sh validate</code>')];
   const wfs = s.walk_forward || {};
   const avail = [['filter', 'Có bộ lọc thị trường'], ['nofilter', 'Không lọc (để so sánh)']].filter(([k]) => wfs[k]);
@@ -689,7 +703,7 @@ function renderBacktest(post) {
         ${kv('Giai đoạn có lãi', `${sm.profitable} / ${sm.n}`, sm.profitable > sm.n / 2 ? 'up' : 'down', 'Số giai đoạn 6 tháng có lãi / tổng số giai đoạn. Ổn định = ≥ 75%.')}
         ${kv('Thắng thị trường', `${sm.beat_market} / ${sm.n}`, '', 'Số giai đoạn lời nhiều hơn (hoặc lỗ ít hơn) so với mua rồi giữ.')}
         ${kv('Tổng lãi/lỗ các giai đoạn', fmtPct(sm.sum_profit_pct), sm.sum_profit_pct > 0 ? 'up' : 'down', 'Cộng % lãi/lỗ của các giai đoạn (mỗi giai đoạn bắt đầu lại từ vốn ban đầu).')}
-        ${kv('Sụt vốn tệ nhất', `${sm.worst_dd_pct.toFixed(1)}%`, '', TIPS.dd)}</div>`;
+        ${kv('Sụt vốn tệ nhất', fmtPct(sm.worst_dd_pct, 1, false), '', TIPS.dd)}</div>`;
     }).join('')}</div>`);
     out.push(caption(`Cập nhật: ${esc((wf.generated || '').replace('T', ' '))} · Ô xanh = có lãi, ô đỏ = lỗ trong giai đoạn đó. Ổn định = có lãi ở ≥ 75% số giai đoạn.`));
   }
@@ -703,13 +717,13 @@ function renderBacktest(post) {
     { key: 'profit_pct', label: 'Lợi nhuận %', num: true, fmt: v => `${sg(v)}%`, cls: v => v > 0 ? 'up' : 'down', help: TIPS.bt_profit },
     { key: 'profit_abs', label: 'Lợi nhuận USDT', num: true, fmt: v => sg(v), help: 'Lợi nhuận tính bằng USDT.' },
     { key: 'wins', label: 'Thắng', num: true, help: 'Số lệnh có lãi.' }, { key: 'losses', label: 'Thua', num: true, help: 'Số lệnh bị lỗ.' },
-    { key: 'dd_pct', label: 'Sụt vốn tối đa', num: true, fmt: v => `${v.toFixed(2)}%`, help: TIPS.dd },
+    { key: 'dd_pct', label: 'Sụt vốn tối đa', num: true, fmt: v => fmtPct(v, 2, false), help: TIPS.dd },
     { key: 'hold', label: 'Giữ lệnh TB', help: 'Thời gian giữ một lệnh trung bình.' }], bt.comparison || []));
   out.push(chart('c-eq', 460));
   post.push(['c-eq', bt.file, () => C.equityFigure(bt.strategies)]);
   out.push(caption(`Half-Kelly: ${TIPS.kelly} · Thị trường thay đổi trong giai đoạn: ${fmtPct(bt.market)}`));
   for (const st of bt.strategies)
-    out.push(expander(`Chi tiết ${esc(st.name)} — ${st.n} lệnh · Half-Kelly = ${st.kelly.toFixed(1)}% vốn`,
+    out.push(expander(`Chi tiết ${esc(st.name)} — ${st.n} lệnh · Half-Kelly = ${fmtPct(st.kelly, 1, false)} vốn`,
       dataframe([{ key: 'key', label: 'Lý do thoát' }, { key: 'trades', label: 'Số lệnh', num: true },
                  { key: 'profit_pct', label: 'Lợi nhuận %', num: true, fmt: v => `${sg(v)}%`, cls: v => v > 0 ? 'up' : 'down' },
                  { key: 'wins', label: 'Thắng', num: true }, { key: 'losses', label: 'Thua', num: true }], st.exits)
@@ -719,6 +733,11 @@ function renderBacktest(post) {
                    { key: 'pct', label: 'profit %', num: true, fmt: v => `${sg(v)}%`, cls: v => v > 0 ? 'up' : 'down' },
                    { key: 'abs', label: 'profit_abs', num: true, fmt: v => sg(v) }], [...st.last_trades].reverse(), { maxHeight: 420 })));
   return out.join('');
+}
+function renderBacktest(post) {
+  const s = snap();
+  if (!s) return loading() ? '<div class="loading">Đang tải kết quả...</div>' : emptyState('🧪', 'Chưa có kết quả', 'Trên Mac chạy backtest rồi xuất dữ liệu cho bản web:', './run.sh web-data');
+  return renderBacktestHtml(s, post);
 }
 
 /* ------------------------------------------------------------------ chuyển tab */
@@ -777,6 +796,7 @@ function clampNum(input) {
   return Math.min(max, Math.max(min, v));
 }
 
+if (typeof document !== 'undefined') {
 document.addEventListener('click', e => {
   const tab = e.target.closest('[role=tab][data-tab]');
   if (tab) return setTab(tab.dataset.tab);
@@ -863,3 +883,4 @@ const h = location.hash.slice(1);
 setTab(LEGACY[h] || h || 'home', { scroll: false });
 if (h === 'signals') setTimeout(() => document.getElementById('tin-hieu')?.scrollIntoView({ block: 'start' }), 1200);
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+}
